@@ -159,6 +159,20 @@ fn a_failure_asks_the_user_and_holds_no_place() {
     assert_eq!(state["cards"][0]["why"], "exit code 3\nlooked\nit is red");
 }
 
+/// The same as in `the_next_step_gets_what_a_real_run_gives` of the rehearsal.
+#[test]
+fn a_command_without_output_and_one_ended_by_a_signal() {
+    let d = folder("signal");
+    let _service = serve(&d);
+    let second = "[ \"$IN_OUT_0\" = 'exit code 0' ] && printf '  a\\n'";
+    let third = "[ \"$IN_OUT_1\" = $'exit code 0\\n  a' ] && kill -9 $$";
+    let id = start(&d, &["true", second, third], &["x"]);
+    assert_eq!(job(&d, &id, "waiting")["at"], 2);
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["cards"][0]["why"], "exit code 137");
+}
+
 #[test]
 fn the_service_ends_and_comes_back() {
     let d = folder("back");

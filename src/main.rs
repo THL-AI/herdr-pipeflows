@@ -1,10 +1,12 @@
 mod check;
 mod command;
+mod copy;
 mod draw;
 mod folders;
 mod job;
 mod json;
 mod pipeline;
+mod rehearse;
 mod service;
 mod state;
 mod timers;
@@ -23,6 +25,7 @@ pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
 pipeflows numbers --file FILE --json
                                what a pipeline takes, as JSON; not yet for one with finished jobs
 pipeflows check FILE           what is wrong in a pipeline file or a timers.json; draws it and remembers its project
+pipeflows rehearse ...         tries the commands of a pipeline on a copy of the project; alone it says how
 pipeflows list                 every pipeline of every known project, as JSON
 pipeflows unseen --file FILE   what is in the folder of the user and a new job would not see, as JSON";
 
@@ -55,6 +58,19 @@ fn main() -> ExitCode {
         ["check", file] => check::check(Path::new(file)),
         ["list"] => folders::list(),
         ["unseen", "--file", file] => folders::unseen(Path::new(file)),
+        ["rehearse"] => Ok(rehearse::HOW.into()),
+        ["rehearse", "new", file, case] => rehearse::new(Path::new(file), case),
+        ["rehearse", "step", folder, step, ref given @ ..] => {
+            rehearse::step(Path::new(folder), step, given)
+        }
+        ["rehearse", "push", folder, branch, path, text] => {
+            rehearse::push(Path::new(folder), branch, path, text)
+        }
+        ["rehearse", "end", file] => rehearse::end(Path::new(file)),
+        ["rehearse", ..] => {
+            eprintln!("{}", rehearse::HOW);
+            return ExitCode::from(2);
+        }
         _ => return wrong_usage(),
     };
     match result {
