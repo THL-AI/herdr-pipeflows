@@ -12,10 +12,27 @@ pub fn read(file: &Path) -> Result<Value, String> {
     parse(&text)
 }
 
+/// The same for a file that may not be there.
+pub fn read_or(file: &Path, without: Value) -> Result<Value, String> {
+    if !file.exists() {
+        return Ok(without);
+    }
+    read(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 pub fn parse(text: &str) -> Result<Value, String> {
     serde_json::from_str::<Strict>(text)
         .map(|s| s.0)
         .map_err(|e| e.to_string())
+}
+
+/// Replaces a file as a whole, so that nobody ever reads half of it.
+pub fn write(file: &Path, value: &Value) -> Result<(), String> {
+    let new = file.with_extension(format!("{}.new", std::process::id()));
+    std::fs::create_dir_all(file.parent().unwrap_or(file))
+        .and_then(|()| std::fs::write(&new, format!("{value:#}\n")))
+        .and_then(|()| std::fs::rename(&new, file))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 struct Strict(Value);
