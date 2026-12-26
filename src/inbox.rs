@@ -2,10 +2,10 @@
 //! so nothing is lost while the service is down.
 
 use crate::command::as_text;
-use crate::folders;
+use crate::herdr::{self, Trouble};
 use crate::job::{Job, now};
 use crate::json::{self, list, text};
-use crate::state;
+use crate::{agent, folders, state};
 use serde_json::{Value, json};
 use std::io::Read;
 
@@ -48,6 +48,51 @@ pub fn answer(id: &str, card: &str, choice: &str, note: &str) -> Result<String, 
     }
     send(&json!({"cmd": "answer", "job": id, "card": open["id"], "choice": choice, "note": note}))?;
     Ok(String::new())
+}
+
+/// `pipeflows stop`, `continue` and `parallel`.
+pub fn to_all(command: &Value) -> Result<String, String> {
+    only_the_user()?;
+    send(command)?;
+    Ok(String::new())
+}
+
+/// `pipeflows cancel`.
+pub fn cancel(id: &str) -> Result<String, String> {
+    only_the_user()?;
+    // The service may not have taken the start yet. It writes the file of the job before it removes the command.
+    let mut waiting = folders::files(&folders::home().join("inbox")).into_iter();
+    let is_new = waiting.any(|f| json::read(&f).is_ok_and(|c| c["job"]["id"] == id));
+    if !is_new && the_job(id)?.is_over() {
+        return Err(format!("{id} is over already"));
+    }
+    send(&json!({"cmd": "cancel", "job": id}))?;
+    Ok(String::new())
+}
+
+/// Stands for the tab of `pipeflows log` among those of the steps. No step can be called so.
+pub const LOG: &str = "+log";
+
+/// `pipeflows log`: a tab with what the last command prints, also while it runs.
+pub fn log(id: &str) -> Result<String, String> {
+    let job = the_job(id)?;
+    let folder = folders::home().join("logs").join(id);
+    let logs = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    // The names are in the order of the runs.
+    let last = logs.map(|f| f.path()).max();
+    let last = last.ok_or("Nothing has been printed yet.")?;
+    let argv = ["tail", "-n", "+1", "-F", &last.to_string_lossy()].map(String::from);
+    let (space, tab) = (format!("pl-{}", job.root), format!("pl-{id}-{LOG}"));
+    let name = agent::name(&format!("{id}/{LOG}"));
+    let address = herdr::start(&name, &space, &tab, &folders::home(), &argv);
+    let address = address.map_err(|why| match why {
+        Trouble::Gone => "Herdr does not know the new tab".into(),
+        Trouble::Away(why) | Trouble::Refused(why) => why,
+    })?;
+    send(&json!({"cmd": "log", "job": id, "address": address}))?;
+    let title = job.title.chars().take(40).collect();
+    let _ = herdr::name(space, title, tab, "Output".into()).join();
+    Ok(address)
 }
 
 /// The input of an agent for the step that it works on.

@@ -29,6 +29,11 @@ pipeflows status               what the service does, for people
 pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
 pipeflows answer JOB CARD CHOICE [NOTE]
                                answers a card
+pipeflows cancel JOB           ends a job, with all that it calls
+pipeflows stop                 halts all work on this computer, also after a restart
+pipeflows continue             lets it go on
+pipeflows parallel N           how many jobs work at once, 1 to 9
+pipeflows log JOB              shows what its last command prints, in a tab of Herdr
 pipeflows numbers --file FILE [--last N] [--job JOB] --json
                                what a pipeline takes, as JSON: the average of its last finished jobs, or one job; prices not yet
 pipeflows check FILE           what is wrong in a pipeline file or a timers.json; draws it and remembers its project
@@ -65,6 +70,14 @@ fn main() -> ExitCode {
         },
         ["answer", job, card, choice] => inbox::answer(job, card, choice, ""),
         ["answer", job, card, choice, note] => inbox::answer(job, card, choice, note),
+        ["cancel", job] => inbox::cancel(job),
+        ["stop"] => inbox::to_all(&serde_json::json!({"cmd": "stop"})),
+        ["continue"] => inbox::to_all(&serde_json::json!({"cmd": "continue"})),
+        ["parallel", n] => match n.parse() {
+            Ok(n @ 1..=9_u64) => inbox::to_all(&serde_json::json!({"cmd": "parallel", "n": n})),
+            _ => return wrong_usage(),
+        },
+        ["log", job] => inbox::log(job),
         [
             "hand-in",
             job,
@@ -80,8 +93,6 @@ fn main() -> ExitCode {
             Err(_) => return wrong_usage(),
         },
         // Known, so that they are refused and not called wrong usage.
-        ["cancel", job] => inbox::the_job(job)
-            .and_then(|_| Err("this version cannot cancel a job yet, only by its card".into())),
         ["timer", _, "on" | "off"] => Err("this version cannot turn on a timer yet".into()),
         ["hook", _, ..] => Err("this version cannot pull a hook yet".into()),
         ["check", file] => check::check(Path::new(file)),
