@@ -335,6 +335,127 @@ fn a_copy_that_was_cut_short_is_made_anew() {
 }
 
 #[test]
+fn a_service_that_is_killed_while_a_job_ends_loses_no_work() {
+    for is_kept in [true, false] {
+        let d = folder(&format!("ends-{is_kept}"));
+        let run =
+            "ls; until [ -e ../go ]; do sleep 0.05; done; [ ! -e ../keep ] || echo x > work.txt";
+        if is_kept {
+            fs::create_dir_all(d.join("home/work")).unwrap();
+            fs::write(d.join("home/work/keep"), "").unwrap();
+        }
+        let id = start(&d, &[run], &["x"]);
+        let mut service = serve(&d);
+        job(&d, &id, "working");
+        let file = d.join(format!("home/jobs/{id}.json"));
+        let working = fs::read_to_string(&file).unwrap();
+        fs::write(d.join("home/work/go"), "").unwrap();
+        job(&d, &id, "done");
+        assert_eq!(kept(&d, &id), is_kept);
+        service.end("-TERM");
+
+        // As if it was killed before it could write that the job is done.
+        fs::write(&file, working).unwrap();
+        let work = d.join("home/work").join(&id);
+        if !is_kept {
+            // And in the middle of removing the copy.
+            let work = work.display();
+            in_shop(
+                &d,
+                &format!(
+                    "git worktree add -q --detach {work}.old; rm {work}.old/a.txt; echo '[]' > {work}.json"
+                ),
+            );
+        }
+        fs::remove_file(d.join("home/logs").join(&id).join("001-s0.log")).unwrap();
+        let _service = serve(&d);
+        until("the step has run again", || {
+            let text = fs::read_to_string(&file).unwrap();
+            text.contains("\"done\"").then_some(())
+        });
+        job(&d, &id, "done");
+        let there = if is_kept {
+            "a.txt\nwork.txt\n"
+        } else {
+            "a.txt\n"
+        };
+        assert_eq!(printed(&d, &id, "001-s0"), there);
+        assert_eq!(kept(&d, &id), is_kept);
+        assert_eq!(work.join("work.txt").exists(), is_kept);
+        let copies = in_shop(&d, "git worktree list").lines().count();
+        assert_eq!(copies, 1 + usize::from(is_kept));
+        assert!(!d.join(format!("home/work/{id}.old")).exists());
+    }
+}
+
+/// Gives the project a remote, `d/remote`, and fetches from it once.
+fn make_remote(d: &Path) {
+    make_repo(d);
+    in_shop(
+        d,
+        "git clone -q --bare . ../remote; git remote add origin ../remote; git fetch -q; git remote set-head origin --auto > /dev/null",
+    );
+}
+
+#[test]
+fn a_remote_that_hangs_holds_up_nobody_else() {
+    let d = folder("hangs");
+    make_remote(&d);
+    in_shop(
+        &d,
+        "git config remote.origin.uploadpack \"echo x >> '$PWD/../fetches'; sleep 60; false\"",
+    );
+    let fetches = || {
+        let text = fs::read_to_string(d.join("fetches")).unwrap_or_default();
+        text.lines().count()
+    };
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
+    let hanging = start(&d, &["true"], &["x"]);
+    let mut service = serve(&d);
+    until("it fetches", || (fetches() == 1).then_some(()));
+    // Another project, without a remote.
+    in_shop(
+        &d,
+        "mkdir ../other; cp -R .pipeflows ../other; cd ../other; git init -q; git config user.name t; git config user.email t@t; git commit -q --allow-empty -m one",
+    );
+    let (code, out, err) = run(&d, &["start", "--file", "other/.pipeflows/p.json", "x"]);
+    assert_eq!(code, 0, "{err}");
+    job(&d, out.trim(), "done");
+    job(&d, &hanging, "working");
+    assert_eq!(fetches(), 1);
+    service.end("-TERM");
+
+    // Once for each run of the step, and then the user is asked.
+    fs::write(d.join("home/settings.json"), r#"{"stepMinutes": 0.02}"#).unwrap();
+    let _service = serve(&d);
+    job(&d, &hanging, "waiting");
+    assert_eq!(fetches(), 3);
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    assert!(state.contains("git fetch: It was stopped after 0.02 minutes"));
+}
+
+#[test]
+fn a_fetch_that_is_locked_out_is_tried_again() {
+    let d = folder("locked");
+    make_remote(&d);
+    in_shop(
+        &d,
+        "git commit -q --allow-empty -m two; git -C ../remote fetch -q ../shop main:main; touch .git/refs/remotes/origin/main.lock",
+    );
+    let id = start(&d, &["git log -1 --format=%s"], &["x"]);
+    let _service = serve(&d);
+    until("git says so", || {
+        let log = d.join(format!("home/logs/{id}/001-s0.log"));
+        let text = fs::read_to_string(log).ok()?;
+        text.contains("lock").then_some(())
+    });
+    fs::remove_file(d.join("shop/.git/refs/remotes/origin/main.lock")).unwrap();
+    let j = job(&d, &id, "done");
+    assert_eq!(j["results"].as_array().unwrap().len(), 1);
+    assert!(printed(&d, &id, "001-s0").ends_with("two\n"));
+}
+
+#[test]
 fn what_setup_brings_and_refuses() {
     let d = folder("setup");
     make_repo(&d);

@@ -34,6 +34,11 @@ pub fn setups(id: &str) -> PathBuf {
     home().join("work").join(format!("{id}.json"))
 }
 
+/// Where a copy goes to be removed. Nothing in it is needed any more.
+pub fn old(id: &str) -> PathBuf {
+    home().join("work").join(format!("{id}.old"))
+}
+
 /// The TMPDIR of the commands of a job and of all that it calls.
 pub fn tmp(id: &str) -> PathBuf {
     home().join("tmp").join(id)

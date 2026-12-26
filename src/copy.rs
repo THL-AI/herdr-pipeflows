@@ -4,13 +4,17 @@ use crate::command::{Broken, Task};
 use crate::folders::{self, git};
 use crate::json::{self, fits, text, texts};
 use serde_json::json;
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
+use std::{fs, io};
 
-/// Jobs of one project share its repo, and git lets only one fetch or add a worktree at a time.
-static MAKING: Mutex<()> = Mutex::new(());
+/// Jobs of one project share its repo, and git lets only one fetch or add a worktree at a time. So each repo has a lock.
+static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+
+/// How long one git command may take. A remote that does not answer must not hold a job up for as long as a step may work.
+const GIT_MINUTES: f64 = 10.0;
 
 /// Makes the copy when there is none yet, and does each `setup` of the job that it has not had.
 pub fn prepare(task: &Task) -> Result<(), Broken> {
@@ -18,6 +22,8 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
     let file = folders::setups(&task.root);
     let mut had = json::read_or(&file, json!([])).map_err(Broken::Error)?;
     if !file.exists() || !task.work.exists() {
+        // A mark without its copy goes first: what is made now may be cut short too.
+        gone(fs::remove_file(&file))?;
         make(task)?;
         had = json!([]);
         json::write(&file, &had).map_err(Broken::Error)?;
@@ -33,7 +39,7 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
         if json::has(setup, "run") {
             let mut command = task.command("bash", &task.work);
             command.args(["-c", "--", text(setup, "run")]);
-            task.must("setup: the command", command)?;
+            task.must("setup: the command", command, task.minutes)?;
         }
         had.push(setup.clone());
         json::write(&file, &json!(had)).map_err(Broken::Error)?;
@@ -41,25 +47,58 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
     Ok(())
 }
 
+/// It is fine when there was nothing to remove.
+fn gone(removed: io::Result<()>) -> io::Result<()> {
+    removed.or_else(|e| match e.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    })
+}
+
+/// The lock of the repo that a folder belongs to.
+fn lock(folder: &Path) -> Arc<Mutex<()>> {
+    // Two folders of the user may be worktrees of one repo.
+    let repo = git(folder, &["rev-parse", "--git-common-dir"])
+        .ok()
+        .and_then(|repo| folder.join(repo).canonicalize().ok());
+    let mut all = MAKING.lock().unwrap_or_else(PoisonError::into_inner);
+    all.entry(repo.unwrap_or(folder.into()))
+        .or_default()
+        .clone()
+}
+
 /// Starts from the default branch as it is on the remote now. Without a remote: from what the user has committed.
 fn make(task: &Task) -> Result<(), Broken> {
-    let _alone = MAKING.lock().unwrap_or_else(PoisonError::into_inner);
-    if task.work.exists() {
-        fs::remove_dir_all(&task.work)?;
+    let lock = lock(&task.repo);
+    let _alone = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    gone(fs::remove_dir_all(&task.work))?;
+    let old = folders::old(&task.root);
+    if old.exists() {
+        // The service was killed while it removed the copy. Git may still know it, or not any more.
+        fs::remove_dir_all(&old)?;
+        let old = old.to_string_lossy();
+        let _ = git(&task.repo, &["worktree", "remove", "-f", "-f", &old]);
     }
     fs::create_dir_all(folders::home().join("work"))?;
     let run = |args: &[&str]| {
         let mut command = task.command("git", &task.repo);
-        command.args(args).env("GIT_TERMINAL_PROMPT", "0");
-        task.must(&format!("git {}", args[0]), command)
+        // In English, as we look for a word in what it says.
+        command
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        let minutes = task.minutes.min(GIT_MINUTES);
+        task.must(&format!("git {}", args[0]), command, minutes)
     };
     let mut base = "HEAD";
     if git(&task.repo, &["remote", "get-url", "origin"]).is_ok() {
-        // A step of another job, or the user, may fetch at the same moment, and one of the two fails.
+        // A step of another job, or the user, may fetch at the same moment, and git then locks one of the two out.
         let mut waits = [500, 1000, 2000, 4000].into_iter();
         while let Err(why) = run(&["fetch", "-q", "origin"]) {
             match (why, waits.next()) {
-                (Broken::Error(_), Some(wait)) => std::thread::sleep(Duration::from_millis(wait)),
+                (Broken::Error(why), Some(wait)) if why.contains("lock") => {
+                    std::thread::sleep(Duration::from_millis(wait));
+                }
                 (why, _) => return Err(why),
             }
         }
@@ -98,7 +137,7 @@ fn bring(task: &Task, pattern: &str) -> Result<(), Broken> {
             continue;
         }
         // First beside it: a copy that is cut short must not look like a whole one.
-        let half = folders::tmp(&task.root).join("setup");
+        let half = folders::tmp(&task.root).join(".pipeflows-setup");
         if half.exists() {
             fs::remove_dir_all(&half)?;
         }
@@ -106,7 +145,7 @@ fn bring(task: &Task, pattern: &str) -> Result<(), Broken> {
         let mut command = task.command("cp", &task.repo);
         // Links in a folder stay links; times stay too, as builds go by them.
         command.arg("-RpH").arg(&from).arg(half.join("new"));
-        task.must("setup: cp", command)?;
+        task.must("setup: cp", command, task.minutes)?;
         fs::create_dir_all(to.parent().unwrap_or(&task.work))?;
         fs::rename(half.join("new"), &to)?;
         fs::remove_dir(&half)?;
@@ -148,7 +187,6 @@ fn find(folder: &Path, pattern: &str) -> Vec<PathBuf> {
 /// Removes the copy of a job that is over, but not what would be lost with it. True: it is kept.
 pub fn remove(id: &str, repo: &Path) -> bool {
     let work = folders::work(id);
-    let _ = fs::remove_file(folders::setups(id));
     if !work.exists() {
         return false;
     }
@@ -168,8 +206,23 @@ pub fn remove(id: &str, repo: &Path) -> bool {
         "--branches",
         "--remotes",
     ];
-    let is_free = nothing(&status) && nothing(&commits);
-    !is_free || git(repo, &["worktree", "remove", &work.to_string_lossy()]).is_err()
+    if !nothing(&status) || !nothing(&commits) {
+        return true;
+    }
+    // The service may be killed at any moment here, and the next one then runs the last step again. So the copy
+    // goes away at once, and only then in parts: at its place there is all of it or nothing.
+    let old = folders::old(id);
+    let (from, to) = (work.to_string_lossy(), old.to_string_lossy());
+    if git(repo, &["worktree", "move", &from, &to]).is_err() {
+        return true;
+    }
+    if git(repo, &["worktree", "remove", &to]).is_err() {
+        let _ = git(repo, &["worktree", "move", &to, &from]);
+        return true;
+    }
+    // Last, as a copy without this mark is taken for one that was cut short, and is made anew.
+    let _ = fs::remove_file(folders::setups(id));
+    false
 }
 
 #[cfg(test)]

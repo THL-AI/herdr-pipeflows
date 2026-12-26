@@ -37,13 +37,15 @@ pub struct Task {
     pub work: PathBuf,
     pub setups: Vec<Value>,
     log: PathBuf,
-    minutes: f64,
+    pub minutes: f64,
     stop: Arc<AtomicBool>,
 }
 
 /// Why a run ended before the command of its step did.
 pub enum Broken {
     Stopped,
+    /// It took too long.
+    Late(String),
     Error(String),
 }
 
@@ -95,7 +97,7 @@ impl Task {
                 text: String::new(),
                 summary: "Stopped".into(),
             },
-            Err(Broken::Error(why)) => Answer {
+            Err(Broken::Late(why) | Broken::Error(why)) => Answer {
                 outcome: Outcome::Error,
                 summary: clip(why.lines().next().unwrap_or(""), 150),
                 text: why,
@@ -112,7 +114,7 @@ impl Task {
         command
             .args(["-c", "--", text(&self.step, "run")])
             .envs(self.needs.iter().cloned());
-        let (code, output) = self.execute(command)?;
+        let (code, output) = self.execute(command, self.minutes)?;
         Ok(judge(text(&self.step, "title"), code, &output))
     }
 
@@ -137,9 +139,12 @@ impl Task {
         command
     }
 
-    /// Runs a command that has to work out before the step can begin.
-    pub fn must(&self, what: &str, command: Command) -> Result<(), Broken> {
-        let (code, output) = self.execute(command)?;
+    /// Runs a command that has to work out before the step can begin, for so many minutes at most.
+    pub fn must(&self, what: &str, command: Command, minutes: f64) -> Result<(), Broken> {
+        let (code, output) = self.execute(command, minutes).map_err(|why| match why {
+            Broken::Late(why) => Broken::Late(format!("{what}: {why}")),
+            why => why,
+        })?;
         if code == 0 {
             return Ok(());
         }
@@ -149,25 +154,24 @@ impl Task {
     }
 
     /// The exit code of a command, and what it printed. That also goes to the end of the log.
-    fn execute(&self, command: Command) -> Result<(i32, String), Broken> {
+    fn execute(&self, command: Command, minutes: f64) -> Result<(i32, String), Broken> {
         let log = File::options().append(true).open(&self.log)?;
         let before = log.metadata()?.len();
-        match self.wait(command, log)? {
+        match self.wait(command, log, minutes)? {
             End::Exit(status) => {
                 // As bash says it when a signal has ended a program.
                 let code = status.code().or(status.signal().map(|s| 128 + s));
                 Ok((code.unwrap_or(1), read_ends(&self.log, before)?))
             }
-            End::Late => Err(Broken::Error(format!(
-                "It was stopped after {} minutes",
-                self.minutes
+            End::Late => Err(Broken::Late(format!(
+                "It was stopped after {minutes} minutes"
             ))),
             End::Stopped => Err(Broken::Stopped),
         }
     }
 
     /// The output comes through a pipe: a command that writes to /dev/stderr would empty a file.
-    fn wait(&self, mut command: Command, mut log: File) -> io::Result<End> {
+    fn wait(&self, mut command: Command, mut log: File, minutes: f64) -> io::Result<End> {
         let (mut output, input) = io::pipe()?;
         command.stdout(input.try_clone()?).stderr(input);
         let child = command.spawn();
@@ -187,7 +191,7 @@ impl Task {
                 return Ok(End::Exit(status));
             }
             let is_stopped = self.stop.load(Ordering::Relaxed);
-            if is_stopped || began.elapsed().as_secs_f64() > self.minutes * 60.0 {
+            if is_stopped || began.elapsed().as_secs_f64() > minutes * 60.0 {
                 end(&mut child)?;
                 return Ok(if is_stopped { End::Stopped } else { End::Late });
             }
