@@ -20,6 +20,8 @@ pub fn run(d: &Path, args: &[&str]) -> (i32, String, String) {
         .args(args)
         .current_dir(d)
         .env("PIPEFLOWS_HOME", d.join("home"))
+        // The tests may run in the tab of an agent.
+        .env_remove("HC_TERMINAL_ID")
         .output()
         .unwrap();
     let text = |x: Vec<u8>| String::from_utf8(x).unwrap();

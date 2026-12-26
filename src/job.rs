@@ -1,7 +1,7 @@
 //! A job: what `start` makes, the service moves on, and `jobs/<id>.json` keeps.
 
 use crate::json::{self, has, list, pairs, text, texts};
-use crate::{folders, pipeline};
+use crate::{folders, inbox, pipeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -18,6 +18,8 @@ pub enum Status {
     Calling,
     Waiting,
     Done,
+    /// By the user.
+    Cancelled,
 }
 
 /// The steps are those of the file when the job was started, so a change of the file does not touch it.
@@ -47,9 +49,41 @@ pub struct Job {
     pub from: usize,
     /// The inputs, and what the steps gave: name -> text.
     pub results: BTreeMap<String, String>,
+    /// What agents wrote for the user about their results: name of the result -> text.
+    pub briefs: BTreeMap<String, String>,
+    /// What the whole job is about, in the words of an agent. Only the job that the user started has it.
+    pub about: String,
     /// Id of a step that is over -> its way.
     pub passed: BTreeMap<String, String>,
     pub runs: Vec<Run>,
+    /// The command of all agents that have none of their own.
+    pub agent: String,
+    /// Whether claude gets the MCP servers of the user.
+    pub mcp: bool,
+    /// Id of a step -> where its agent was last.
+    pub tabs: BTreeMap<String, Tab>,
+    /// The number of the current run. An agent has to name it, so that one whose step is over can change nothing.
+    pub ticket: u64,
+    /// The checklist of the agent: each item with its mark.
+    pub plan: Vec<(String, String)>,
+    /// Why its step is done once more, and what the user has added. For the agent of the step.
+    pub feedback: String,
+    pub reply: String,
+    /// The last run of its step broke off after the agent had got its work.
+    pub interrupted: bool,
+    /// Id of a step -> how often it has sent back.
+    pub tries: BTreeMap<String, u64>,
+    /// All that was sent back: `from` (id of the step), `why`, `at`.
+    pub returns: Vec<Value>,
+    /// The last of these, as the state shows it.
+    pub last_return: Option<Value>,
+    /// Why it has ended without doing its work: the user has cancelled it, or said no at its end.
+    pub refused: Option<String>,
+    /// When the current run began, and how long that has waited for the user.
+    pub begun: f64,
+    pub held: f64,
+    /// Id of a step -> how long its cards have waited while nothing ran.
+    pub waits: BTreeMap<String, f64>,
     /// How often its step has broken off in a row.
     pub errors: u32,
     /// How many cards it has had.
@@ -67,6 +101,21 @@ pub struct Run {
     pub summary: String,
     pub start: f64,
     pub end: f64,
+    /// How much of this it has waited for the user.
+    pub waited: f64,
+}
+
+/// Where the agent of a step is, or was.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    /// Its address in Herdr.
+    pub address: String,
+    /// The process of the agent. When another one is in the tab, the agent is gone.
+    pub pid: i64,
+    /// The conversation of claude; "" for any other agent.
+    pub session: String,
+    /// The ticket of the last work that it got; 0 before the first.
+    pub told: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -74,7 +123,11 @@ pub struct Run {
 pub enum Outcome {
     Done,
     Failed,
+    /// The agent has a question.
+    Ask,
     Error,
+    /// The subscription limit is reached.
+    Limit,
     Stopped,
 }
 
@@ -117,6 +170,9 @@ pub fn start(o: &Start) -> Result<String, String> {
             .position(|s| s["id"] == id)
             .ok_or(format!("there is no step {id}"))?,
     };
+    if let Some(what) = not_yet(&p, &file, from) {
+        return Err(format!("this version cannot run {what} yet"));
+    }
     let results = given(&p, from, o)?;
     let first = pipeline::inputs(&p)[0].0;
     let about = text(&p, "about");
@@ -131,7 +187,7 @@ pub fn start(o: &Start) -> Result<String, String> {
     let mut job = new(id, &file, &p, title, results)?;
     (job.at, job.from) = (from, from);
     job.arrive();
-    send(&json!({"cmd": "start", "job": job}))?;
+    inbox::send(&json!({"cmd": "start", "job": job}))?;
     Ok(job.id)
 }
 
@@ -140,6 +196,9 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let step = &caller.steps[caller.at];
     let file = called(Path::new(&caller.file), step);
     let p = pipeline::read(&file).map_err(|bad| format!("{}: {}", file.display(), bad[0]))?;
+    if let Some(what) = not_yet(&p, &file, 0) {
+        return Err(format!("this version cannot run {what} yet"));
+    }
     let value = |name: &Value| {
         let name = name.as_str().unwrap_or("");
         caller.results.get(name).cloned().unwrap_or_default()
@@ -149,6 +208,7 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let mut job = new(id, &file, &p, caller.title.clone(), results.collect())?;
     job.parent = Some(caller.id.clone());
     job.root = caller.root.clone();
+    job.mcp &= caller.mcp;
     let own = std::mem::replace(&mut job.setups, caller.setups.clone());
     for setup in own {
         if !job.setups.contains(&setup) {
@@ -171,9 +231,6 @@ fn new(
     title: String,
     results: BTreeMap<String, String>,
 ) -> Result<Job, String> {
-    if let Some(what) = not_yet(p, file) {
-        return Err(format!("this version cannot run {what} yet"));
-    }
     let folder = file.parent().unwrap_or(file);
     let Some((project, repo)) = folders::project(folder) else {
         return Err(format!("{} is in no folder for pipelines", file.display()));
@@ -199,8 +256,25 @@ fn new(
         at: 0,
         from: 0,
         results,
+        briefs: BTreeMap::new(),
+        about: String::new(),
         passed: BTreeMap::new(),
         runs: vec![],
+        agent: p["agent"].as_str().unwrap_or("claude").into(),
+        mcp: p["mcp"] != false,
+        tabs: BTreeMap::new(),
+        ticket: 0,
+        plan: vec![],
+        feedback: String::new(),
+        reply: String::new(),
+        interrupted: false,
+        tries: BTreeMap::new(),
+        returns: vec![],
+        last_return: None,
+        refused: None,
+        begun: 0.0,
+        held: 0.0,
+        waits: BTreeMap::new(),
         errors: 0,
         cards: 0,
         card: None,
@@ -221,12 +295,82 @@ impl Job {
             Status::Queued
         };
         self.since = now();
+        // Whoever worked on the step before is too late now.
+        self.ticket += 1;
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.status == Status::Done || self.status == Status::Cancelled
+    }
+
+    /// The id of the job that its step calls. Another one each time that it comes to the step, but always the same one
+    /// until then, so that a crash between two writes cannot start it twice.
+    pub fn id_of_child(&self) -> String {
+        format!(
+            "{}-{}-{}",
+            self.id,
+            text(&self.steps[self.at], "id"),
+            self.ticket
+        )
     }
 
     /// The job that its step calls now, when it is there already.
     pub fn child<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
-        let step = self.steps.get(self.at)?;
-        jobs.get(self.children.get(text(step, "id"))?)
+        (self.status == Status::Calling).then(|| jobs.get(&self.id_of_child()))?
+    }
+
+    /// Whether an agent does its step, and not a command.
+    pub fn is_by_agent(&self) -> bool {
+        self.steps[self.at]["kind"] == "agent"
+    }
+
+    /// Whether the agent in this tab has got the work of the current run.
+    pub fn has_its_work(&self, tab: &Tab) -> bool {
+        tab.told == self.ticket
+    }
+
+    /// Whether somebody still waits for what the agent with this ticket has to say.
+    pub fn takes(&self, ticket: u64) -> bool {
+        self.ticket == ticket && [Status::Working, Status::Waiting].contains(&self.status)
+    }
+
+    /// Whether its card is about an agent that is still at work.
+    pub fn is_held(&self) -> bool {
+        let kind = self.card.as_ref().map_or("", |c| text(c, "kind"));
+        kind == "tab" || kind == "late"
+    }
+
+    /// Takes its card away, and counts how long that has waited.
+    pub fn close_card(&mut self) {
+        let waited = now() - self.since;
+        if self.is_held() {
+            self.held += waited;
+        } else if self.card.is_some() {
+            let step = text(&self.steps[self.at], "id").to_string();
+            *self.waits.entry(step).or_default() += waited;
+        }
+        self.card = None;
+        self.since = now();
+    }
+
+    /// How long a step has waited for the user, without a card that is open now.
+    pub fn waited_at(&self, step: &str) -> f64 {
+        let runs = self.runs.iter().filter(|r| r.step == step);
+        self.waits.get(step).unwrap_or(&0.0) + runs.map(|r| r.waited).sum::<f64>()
+    }
+
+    /// How long it has waited for the user, with what it calls now.
+    pub fn waited(&self, jobs: &BTreeMap<String, Job>) -> f64 {
+        let steps = self.steps.iter().map(|s| self.waited_at(text(s, "id")));
+        let card = self.card.as_ref().map_or(0.0, |_| now() - self.since);
+        let child = self.child(jobs).map_or(0.0, |c| c.waited(jobs));
+        // What a run has waited is counted there when the run is over.
+        let held = if self.is_running() { self.held } else { 0.0 };
+        steps.sum::<f64>() + card + child + held
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status == Status::Working || self.is_held()
     }
 
     /// What a caller gets back.
@@ -285,13 +429,28 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
 }
 
 /// What the file has that the engine does not do yet. It is refused, as leaving it out would give the job another meaning.
-fn not_yet(p: &Value, file: &Path) -> Option<String> {
-    for s in list(p, "steps") {
-        if s["kind"] != "check" && s["kind"] != "pipeline" {
-            return Some(format!("steps of the kind {}", text(s, "kind")));
+/// Steps that a job from the step `from` on never comes to do not matter.
+fn not_yet(p: &Value, file: &Path, from: usize) -> Option<String> {
+    let steps = list(p, "steps");
+    let goes_back_to = |s: &Value| steps.iter().position(|to| to["id"] == s["back"]["to"]);
+    let mut first = from;
+    while let Some(to) = steps[first..].iter().filter_map(goes_back_to).min()
+        && to < first
+    {
+        first = to;
+    }
+    for s in &steps[first..] {
+        if s["kind"] == "route" {
+            return Some("steps of the kind route".into());
         }
-        if let Some(way) = ["next", "back"].iter().find(|w| has(s, w)) {
-            return Some(format!("steps with `{way}`"));
+        if s["talk"] == true {
+            return Some("steps with `talk`".into());
+        }
+        if has(s, "next") {
+            return Some("steps with `next`".into());
+        }
+        if s["kind"] == "pipeline" && has(s, "back") {
+            return Some("steps that call a pipeline and have `back`".into());
         }
         if has(s, "else") && s["else"] != pipeline::END {
             return Some("steps with an `else` that is not `end`".into());
@@ -299,7 +458,7 @@ fn not_yet(p: &Value, file: &Path) -> Option<String> {
         if s["kind"] == "pipeline" {
             let file = called(file, s);
             // Whether it can be read at all, the check of the caller has said.
-            let what = json::read(&file).ok().and_then(|p| not_yet(&p, &file));
+            let what = json::read(&file).ok().and_then(|p| not_yet(&p, &file, 0));
             if what.is_some() {
                 return what;
             }
@@ -318,22 +477,6 @@ fn new_id(pipeline: &str) -> String {
         if !folders::job_file(&id).exists() {
             return id;
         }
-    }
-}
-
-/// A command for the service. It waits in the inbox, also while the service is down.
-fn send(command: &Value) -> Result<(), String> {
-    let time = (now() * 1e6) as u64;
-    let name = format!("{time}-{}.json", std::process::id());
-    json::write(&folders::home().join("inbox").join(name), command)
-}
-
-/// Refuses what is about a job: there is none with this id, or the engine cannot do it yet.
-pub fn refuse(id: &str, what: &str) -> String {
-    if json::fits(id, "[a-z0-9-]+") && folders::job_file(id).exists() {
-        format!("this version cannot {what} yet")
-    } else {
-        format!("there is no job {id}")
     }
 }
 

@@ -274,10 +274,14 @@ fn a_start_in_the_middle_and_what_start_refuses() {
         let args = [&["start", "--file", file], args].concat();
         assert_eq!(run(&d, &args).0, code, "{args:?}");
     }
-    let ask = json!({"kind": "human", "needs": ["input"], "ask": "Fine?"});
-    fs::write(d.join(file), pipeline("p", ask)).unwrap();
+    let talk = json!({"kind": "agent", "needs": ["input"], "do": "x", "talk": true});
+    fs::write(d.join(file), pipeline("p", talk)).unwrap();
     let (code, _, err) = run(&d, &["start", "--file", file, "x"]);
-    assert_eq!((code, err.contains("kind human")), (1, true), "{err}");
+    assert_eq!(
+        (code, err.contains("steps with `talk`")),
+        (1, true),
+        "{err}"
+    );
 }
 
 /// The line in the feed about work that is kept.
@@ -683,4 +687,248 @@ fn a_called_pipeline_works_in_the_copy_of_its_caller() {
     let card = &state["cards"][0];
     assert_eq!((&card["root"], &card["job"]), (&json!(id), &j["child"]));
     assert_eq!(card["work"], format!("{home}/work/{id}"));
+}
+
+/// The stand-ins of the exam for claude and Herdr. `answers` is what claude does, one for each message that it gets.
+fn serve_agents(d: &Path, answers: Value) -> Service {
+    let exam = concat!(env!("CARGO_MANIFEST_DIR"), "/exam");
+    let write = "import os, sys; from fakes import FAKE, HERDR\nfor name, text in ('claude', FAKE), ('hc', HERDR):\n  open(name, 'w').write(text); os.chmod(name, 0o755)";
+    let mut python = Command::new("python3");
+    python.args(["-B", "-c", write]).current_dir(d);
+    assert!(python.env("PYTHONPATH", exam).status().unwrap().success());
+    fs::write(d.join("queue.json"), answers.to_string()).unwrap();
+    let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 3}"#;
+    fs::write(d.join("home/settings.json"), settings).unwrap();
+    serve_fakes(d)
+}
+
+fn serve_fakes(d: &Path) -> Service {
+    let pipeflows = Path::new(env!("CARGO_BIN_EXE_pipeflows"));
+    serve_with(
+        d,
+        &[
+            ("FAKE", d),
+            ("HOME", &d.join("me")),
+            ("PIPEFLOWS_HC", &d.join("hc")),
+            ("PIPEFLOWS_APP", Path::new("true")),
+            ("PIPEFLOWS_CLAUDE", &d.join("claude")),
+            ("PIPEFLOWS_COMMAND", pipeflows),
+        ],
+    )
+}
+
+fn start_agent(d: &Path, inputs: &[&str]) -> String {
+    make_repo(d);
+    let names: Vec<String> = (0..inputs.len()).map(|i| format!("in-{i}")).collect();
+    let what: serde_json::Map<_, _> = names.iter().map(|n| (n.clone(), json!("x"))).collect();
+    let step = json!({"id": "a", "title": "A", "kind": "agent", "needs": names, "gives": "x", "do": "work"});
+    let p = json!({"name": "p", "about": "x", "inputs": what, "steps": [step]});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let mut args = vec![
+        "start".into(),
+        "--file".into(),
+        "shop/.pipeflows/p.json".into(),
+    ];
+    for (name, text) in names.iter().zip(inputs) {
+        args.extend(["--set".into(), format!("{name}={text}")]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, out, err) = run(d, &args);
+    assert_eq!(code, 0, "{err}");
+    out.trim().into()
+}
+
+/// What claude was told, message by message.
+fn told(d: &Path) -> Vec<Value> {
+    let calls = fs::read_to_string(d.join("calls.jsonl")).unwrap_or_default();
+    let calls = calls.lines().map(serde_json::from_str);
+    calls.filter_map(Result::ok).collect()
+}
+
+/// The processes of all agents that were started, in the order of their tabs.
+fn agents(d: &Path) -> Vec<String> {
+    let tabs = fs::read_dir(d.join("terms")).map_or(0, Iterator::count);
+    let pid = |n| {
+        let meta = fs::read_to_string(d.join(format!("terms/t{n}/meta"))).unwrap();
+        let meta: Value = serde_json::from_str(&meta).unwrap();
+        meta["pid"].to_string()
+    };
+    (1..=tabs).map(pid).collect()
+}
+
+/// Ends the agents of a test, also when it fails.
+struct Agents<'a>(&'a Path);
+
+impl Drop for Agents<'_> {
+    fn drop(&mut self) {
+        for pid in agents(self.0) {
+            let mut kill = Command::new("kill");
+            let _ = kill.args(["-KILL", &pid]).stderr(Stdio::null()).status();
+        }
+    }
+}
+
+#[test]
+fn an_agent_that_a_crash_left_behind_is_replaced_and_not_doubled() {
+    let d = folder("doubled");
+    let _agents = Agents(&d);
+    let mut service = serve_agents(&d, json!([{"sleep": 30}, {}]));
+    let id = start_agent(&d, &["it"]);
+    until("the agent is at work", || {
+        (told(&d).len() == 1).then_some(())
+    });
+    until("its tab is known", || {
+        job(&d, &id, "working")["terms"][0].as_str().map(|_| ())
+    });
+    service.end("-KILL");
+    // As if it was killed before it could write down the tab.
+    let file = d.join(format!("home/jobs/{id}.json"));
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    saved["tabs"] = json!({});
+    fs::write(&file, saved.to_string()).unwrap();
+    let _service = serve_fakes(&d);
+    job(&d, &id, "done");
+    let agents = agents(&d);
+    assert_eq!((told(&d).len(), agents.len()), (2, 2));
+    assert!(!agents.iter().any(|pid| is_alive(pid)));
+}
+
+#[test]
+fn an_agent_that_is_gone_right_after_its_result_is_done() {
+    let d = folder("gone");
+    let _agents = Agents(&d);
+    let bin = env!("CARGO_BIN_EXE_pipeflows");
+    let hand_in = format!(
+        "set -- $(grep -o 'hand-in p-[0-9a-f]* [0-9]*' \"$FAKE/calls.jsonl\" | tail -1); sleep 0.5; echo fine | '{bin}' hand-in $2 $3 done 'It works'; kill -9 $PPID"
+    );
+    let _service = serve_agents(&d, json!([{"sh": hand_in}]));
+    let id = start_agent(&d, &["it"]);
+    let j = job(&d, &id, "done");
+    let expected = json!([{"step": "A", "outcome": "done", "text": "It works"}]);
+    assert_eq!((&j["results"], told(&d).len()), (&expected, 1));
+}
+
+#[test]
+fn a_cancel_ends_the_agent_and_only_the_user_can_do_it() {
+    let d = folder("cancel");
+    let _agents = Agents(&d);
+    let _service = serve_agents(&d, json!([{"blocked": "may I?", "sleep": 30}]));
+    let id = start_agent(&d, &["it"]);
+    job(&d, &id, "waiting");
+    let answer = |here: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
+        command.args(["answer", &id, "1", "cancel"]);
+        command
+            .env("PIPEFLOWS_HOME", d.join("home"))
+            .env("HC_TERMINAL_ID", here);
+        command.stderr(Stdio::null()).status().unwrap().success()
+    };
+    assert!(!answer("t1"), "that is the tab of the agent");
+    assert!(answer("t2"));
+    let j = job(&d, &id, "cancelled");
+    assert_eq!(
+        (&j["states"], &j["terms"]),
+        (&json!(["cancelled"]), &json!([null]))
+    );
+    assert!(!is_alive(&agents(&d)[0]));
+    assert!(!d.join("home/work").join(&id).exists() && !d.join("home/tmp").join(&id).exists());
+    assert_eq!(run(&d, &["hand-in", &id, "2", "done", "late"]).0, 1);
+}
+
+/// The caller goes on in the same copy, so the agent must not work there any more. `can_interrupt`: whether Herdr does that.
+fn cancel_below(test: &str, can_interrupt: bool) {
+    let d = folder(test);
+    let _agents = Agents(&d);
+    make_repo(&d);
+    let inner = json!({"id": "a", "title": "A", "kind": "agent", "needs": ["input"], "gives": "x", "do": "work"});
+    let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "y"});
+    for (name, step) in [("inner", inner), ("outer", call)] {
+        let p = json!({"name": name, "about": "x", "input": "x", "steps": [step]});
+        let file = d.join(format!("shop/.pipeflows/{name}.json"));
+        fs::write(file, p.to_string()).unwrap();
+    }
+    // Left alone, the first one writes into the copy while the second one is there.
+    let answers = json!([{"sleep": 5, "sh": "touch \"$FAKE/went-on\""}, {"sleep": 6}]);
+    let mut service = serve_agents(&d, answers);
+    service.end("-TERM");
+    let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 30, "stepMinutes": 0.02}"#;
+    fs::write(d.join("home/settings.json"), settings).unwrap();
+    if !can_interrupt {
+        let hc = fs::read_to_string(d.join("hc")).unwrap();
+        let broken = hc.replace("(me / \"interrupt\").touch()", "sys.exit(\"no\")");
+        assert_ne!(hc, broken);
+        fs::write(d.join("hc"), broken).unwrap();
+    }
+    let _service = serve_fakes(&d);
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    let first = job(&d, id, "waiting")["child"].clone();
+    let first = first.as_str().unwrap();
+    assert_eq!(run(&d, &["answer", first, "1", "cancel"]).0, 0);
+    job(&d, first, "cancelled");
+    until("the caller asks", || {
+        (job(&d, id, "waiting")["child"] == Value::Null).then_some(())
+    });
+    assert_eq!(run(&d, &["answer", id, "1", "again"]).0, 0);
+    job(&d, id, "done");
+    let calls = told(&d);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["cwd"], calls[1]["cwd"]);
+    assert!(!d.join("went-on").exists(), "two agents were in one copy");
+}
+
+#[test]
+fn a_cancel_of_a_called_pipeline_stops_its_agent() {
+    cancel_below("cancel-below", true);
+}
+
+#[test]
+fn an_agent_that_cannot_be_interrupted_is_ended() {
+    cancel_below("cancel-below-kill", false);
+}
+
+#[test]
+fn work_that_is_too_long_for_an_argument_comes_in_a_file() {
+    let d = folder("words");
+    let _agents = Agents(&d);
+    let _service = serve_agents(
+        &d,
+        json!([{"sh": "cp \"$TMPDIR\"/*.md \"$FAKE/work.tmp\"; mv \"$FAKE/work.tmp\" \"$FAKE/work.md\""}]),
+    );
+    let long = "é".repeat(30_000);
+    // Without its way to hand in, which stands in the file, the stand-in cannot go on.
+    start_agent(&d, &[&long, &long]);
+    let prompt = until("it is told", || {
+        told(&d).first().map(|c| c["prompt"].clone())
+    });
+    assert!(
+        prompt
+            .as_str()
+            .unwrap()
+            .ends_with(".md and do what it says."),
+        "{prompt}"
+    );
+    let work = until("it is copied", || {
+        fs::read_to_string(d.join("work.md")).ok()
+    });
+    assert_eq!(work.matches(&long).count(), 2);
+    assert!(work.contains(" hand-in p-"));
+}
+
+#[test]
+fn the_limit_outlives_the_service() {
+    let d = folder("limit");
+    let _agents = Agents(&d);
+    let mut service = serve_agents(&d, json!([{"limit": 1}, {}]));
+    let id = start_agent(&d, &["it"]);
+    until("it waits", || {
+        let j = job(&d, &id, "queued");
+        (j["note"] == "waits for the limit").then_some(())
+    });
+    service.end("-TERM");
+    let _service = serve_fakes(&d);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(job(&d, &id, "queued")["note"], "waits for the limit");
+    assert_eq!(told(&d).len(), 1);
 }

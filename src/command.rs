@@ -159,6 +159,24 @@ pub enum Broken {
     Error(String),
 }
 
+impl From<Result<Answer, Broken>> for Answer {
+    fn from(result: Result<Answer, Broken>) -> Answer {
+        match result {
+            Ok(answer) => answer,
+            Err(Broken::Stopped) => Answer {
+                outcome: Outcome::Stopped,
+                text: String::new(),
+                summary: "Stopped".into(),
+            },
+            Err(Broken::Late(why) | Broken::Error(why)) => Answer {
+                outcome: Outcome::Error,
+                summary: clip(why.lines().next().unwrap_or(""), 150),
+                text: why,
+            },
+        }
+    }
+}
+
 impl From<io::Error> for Broken {
     fn from(e: io::Error) -> Broken {
         Broken::Error(format!("The step could not run: {e}"))
@@ -198,27 +216,21 @@ impl Task {
         }
     }
 
+    /// Runs the command of its step.
     pub fn run(self) -> Answer {
-        match self.work() {
-            Ok(answer) => answer,
-            Err(Broken::Stopped) => Answer {
-                outcome: Outcome::Stopped,
-                text: String::new(),
-                summary: "Stopped".into(),
-            },
-            Err(Broken::Late(why) | Broken::Error(why)) => Answer {
-                outcome: Outcome::Error,
-                summary: clip(why.lines().next().unwrap_or(""), 150),
-                text: why,
-            },
-        }
+        self.work().into()
     }
 
-    fn work(&self) -> Result<Answer, Broken> {
+    /// Makes all that a step finds around it.
+    pub fn prepare(&self) -> Result<(), Broken> {
         fs::create_dir_all(self.log.parent().unwrap_or(&self.log))?;
         fs::create_dir_all(folders::tmp(&self.root))?;
         File::create(&self.log)?;
-        copy::prepare(self)?;
+        copy::prepare(self)
+    }
+
+    fn work(&self) -> Result<Answer, Broken> {
+        self.prepare()?;
         let command = self.at(&self.work, bash(&self.step, &self.results));
         let (code, output) = self.execute(command, self.minutes)?;
         Ok(answer(&self.step, code, &output))
