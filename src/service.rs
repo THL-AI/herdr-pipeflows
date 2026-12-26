@@ -296,6 +296,7 @@ impl Service {
                         start: child.created,
                         end: child.since,
                         waited: child.waited(&self.jobs),
+                        session: String::new(),
                     });
                     match &child.refused {
                         None => self.go_on(&mut job, "", child.answer()),
@@ -481,6 +482,8 @@ impl Service {
         {
             let _ = log.write_all(screen.as_bytes());
         }
+        let session = job.tabs.get(step).map(|t| t.session.clone());
+        let session = session.unwrap_or_default();
         job.runs.push(Run {
             step: step.into(),
             outcome,
@@ -488,6 +491,7 @@ impl Service {
             start: job.begun,
             end: now(),
             waited: job.held,
+            session,
         });
     }
 
