@@ -3,7 +3,7 @@
 use crate::json::{pairs, text};
 use regex_lite::Regex;
 use serde_json::{Map, Value};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -48,7 +48,12 @@ pub fn variables(names: &[&str], results: &Map<String, Value>) -> Vec<(String, S
         .collect()
 }
 
-/// The exit code, and all that was printed. What the command leaves running in its process group is ended with it.
+/// Ends a process group, whose number is the first line it reads, when nobody holds the other end of its input any more.
+const END_GROUP: &str = r#"trap '' INT TERM HUP
+read -r group && { read -r _; kill -KILL -- "-$group"; }"#;
+
+/// The exit code, and all that was printed, without NUL: no variable can hold it, and the output may become one.
+/// What the command leaves running in its process group is ended with it, and all of it when we are ended ourselves.
 pub fn run(mut command: Command) -> Result<(i32, String), String> {
     let wrong = |e: std::io::Error| format!("cannot run the command: {e}");
     let (mut reader, writer) = std::io::pipe().map_err(wrong)?;
@@ -57,20 +62,32 @@ pub fn run(mut command: Command) -> Result<(i32, String), String> {
         .stdout(writer.try_clone().map_err(wrong)?)
         .stderr(writer)
         .process_group(0);
-    let mut child = command.spawn().map_err(wrong)?;
+    // Only we hold `alive`, so it closes however we end. The helper has its own group, or Ctrl-C would end it too.
+    let (input, mut alive) = std::io::pipe().map_err(wrong)?;
+    let mut helper = Command::new("bash")
+        .args(["-c", END_GROUP])
+        .stdin(input)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null()) // usually nothing is left to end, and it would say so
+        .process_group(0)
+        .spawn()
+        .map_err(wrong)?;
+    let child = command.spawn();
     drop(command); // it holds the other end of the pipe, and reading ends only when nobody does
     let reading = std::thread::spawn(move || {
         let mut all = vec![];
         reader.read_to_end(&mut all).map(|_| all)
     });
-    let status = child.wait().map_err(wrong)?;
-    // Usually nothing is left, and then this fails.
-    let _ = Command::new("bash")
-        .args(["-c", &format!("kill -KILL -- -{}", child.id())])
-        .stderr(Stdio::null())
-        .status();
+    let status = child.and_then(|mut child| {
+        let told = writeln!(alive, "{}", child.id());
+        let status = child.wait();
+        told.and(status)
+    });
+    drop(alive);
+    let _ = helper.wait();
+    let status = status.map_err(wrong)?;
     let output = reading.join().expect("reading does not panic");
-    let output = String::from_utf8_lossy(&output.map_err(wrong)?).into_owned();
+    let output = String::from_utf8_lossy(&output.map_err(wrong)?).replace('\0', "");
     let code = status.code().or(status.signal().map(|s| -s));
     Ok((code.unwrap_or(-1), output))
 }

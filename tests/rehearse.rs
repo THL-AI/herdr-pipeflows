@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -298,6 +299,55 @@ fn what_a_command_leaves_running_is_ended() {
     let out = shop.step(&shop.case("normal"), "s1", &["ticket=1"]);
     has(&out, &["pid ", "exit code 0"]);
     assert!(began.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn a_command_ends_when_rehearse_is_ended() {
+    let shop = Shop::new("ended");
+    shop.write(
+        &[run(
+            "sleep 7777 & echo $! > ../pid.new; mv ../pid.new ../pid; wait",
+        )],
+        json!({}),
+    );
+    // Ctrl-C reaches the whole group of `rehearse`, the others only itself.
+    for (signal, group) in [("INT", "-"), ("TERM", ""), ("KILL", "")] {
+        let d = shop.case("normal");
+        let mut c = shop.command(env!("CARGO_BIN_EXE_pipeflows"));
+        c.args(["rehearse", "step", d.to_str().unwrap(), "s1", "ticket=1"]);
+        let mut rehearse = c.process_group(0).spawn().unwrap();
+        within_seconds("the command starts", || d.join("pid").exists());
+        let kill = format!("kill -{signal} -- {group}{}", rehearse.id());
+        shop.sh(&kill, ".");
+        assert!(!rehearse.wait().unwrap().success());
+        let pid = fs::read_to_string(d.join("pid")).unwrap();
+        let gone = format!("! kill -0 {}", pid.trim());
+        within_seconds(&format!("{signal} ends sleep"), || {
+            let mut c = shop.command("bash");
+            c.args(["-c", &gone]).output().unwrap().status.success()
+        });
+    }
+}
+
+#[track_caller]
+fn within_seconds(what: &str, is_so: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !is_so() {
+        assert!(began.elapsed() < Duration::from_secs(20), "not so: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_result_with_nul_reaches_the_next_step() {
+    let shop = Shop::new("nul");
+    shop.write(
+        &[run("printf 'a\\0b'"), run("echo \"[$IN_R1]\"")],
+        json!({}),
+    );
+    let d = shop.case("normal");
+    shop.step(&d, "s1", &["ticket=1"]);
+    has(&shop.step(&d, "s2", &[]), &["[exit code 0\nab]"]);
 }
 
 #[test]
