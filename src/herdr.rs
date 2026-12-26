@@ -1,0 +1,179 @@
+//! All that the engine wants from Herdr, which holds the agents in its tabs. See "Around the engine" in INTERFACE.md.
+
+use crate::command::program;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// Why Herdr did not do it.
+pub enum Trouble {
+    /// There is no such tab, or another program is in it.
+    Gone,
+    /// It does not answer now, as while it starts again. That says nothing about the tabs: they live on.
+    Away(String),
+    /// It answered, and will not do it.
+    Refused(String),
+}
+
+/// What the program in a tab says about itself.
+#[derive(Clone, PartialEq)]
+pub struct Look {
+    /// working, blocked (it asks for something), idle, done, error, or "" when it has never said it.
+    pub state: String,
+    pub said: String,
+    /// Goes up each time when it stops working.
+    pub turn: u64,
+}
+
+fn installed(variable: &str, name: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(
+        || {
+            let home = std::env::home_dir().unwrap_or_default();
+            home.join(".local/bin").join(name)
+        },
+        PathBuf::from,
+    )
+}
+
+fn core(args: &[&str], seconds: u64) -> Result<String, Trouble> {
+    call(&installed("PIPEFLOWS_HC", "herdr-core"), args, seconds)
+}
+
+/// What a program prints. It gets so many seconds.
+fn call(path: &Path, args: &[&str], seconds: u64) -> Result<String, Trouble> {
+    let what = format!("{} {}", path.display(), args[0]);
+    let mut command = program(&path.to_string_lossy());
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command
+        .spawn()
+        .map_err(|e| Trouble::Refused(format!("{what}: {e}")))?;
+    let pid = child.id() as libc::pid_t;
+    let (sender, over) = mpsc::channel();
+    std::thread::spawn(move || sender.send(child.wait_with_output()));
+    let Ok(done) = over.recv_timeout(Duration::from_secs(seconds)) else {
+        // SAFETY: it only sends a signal, to a child that is not over.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        return Err(Trouble::Away(format!("{what}: no answer in {seconds} s")));
+    };
+    let done = done.map_err(|e| Trouble::Refused(format!("{what}: {e}")))?;
+    let out = String::from_utf8_lossy(&done.stdout).into_owned();
+    if done.status.success() {
+        return Ok(out);
+    }
+    let said = String::from_utf8_lossy(&done.stderr);
+    let why = format!("{what}: {}{}", said.trim(), out.trim());
+    let error: Value = serde_json::from_str(&said).unwrap_or_default();
+    Err(match error["error"]["kind"].as_str() {
+        Some("not_found") => Trouble::Gone,
+        Some("unavailable") => Trouble::Away(why),
+        _ => Trouble::Refused(why),
+    })
+}
+
+/// Starts a program in a tab, in the place of the one that had this name. Returns the address of the tab.
+/// The window finds it by the ids of its space and its tab. It may be done twice, as the second one ends the first.
+pub fn start(
+    name: &str,
+    space: &str,
+    tab: &str,
+    folder: &Path,
+    argv: &[String],
+) -> Result<String, Trouble> {
+    if let Err(Trouble::Away(why)) = kill(name) {
+        return Err(Trouble::Away(why));
+    }
+    let (space, tab) = (format!("herdr.space={space}"), format!("herdr.tab={tab}"));
+    let folder = folder.to_string_lossy();
+    let mut args = vec!["run", "--bg", "--no-parent", "--json", "--name", name];
+    args.extend(["--cwd", &folder, "--label", &space, "--label", &tab, "--"]);
+    args.extend(argv.iter().map(String::as_str));
+    let out = core(&args, 40)?;
+    let answer: Value = serde_json::from_str(&out).unwrap_or_default();
+    let address = answer["address"].as_str().or(answer["terminal"].as_str());
+    let address = address.ok_or(Trouble::Refused(format!("herdr-core run said: {out}")))?;
+    Ok(address.into())
+}
+
+/// The process of the program that was just started there. 0: it has ended at once, and a shell is in its place.
+pub fn pid(address: &str, argv: &[String]) -> Result<i64, Trouble> {
+    let tab = get(address)?;
+    let is_it = tab["argv"] == json!(argv);
+    Ok(tab["pid"].as_i64().filter(|_| is_it).unwrap_or(0))
+}
+
+fn get(address: &str) -> Result<Value, Trouble> {
+    match core(&["get", address, "--json"], 40) {
+        Ok(out) => serde_json::from_str(&out).map_err(|e| Trouble::Away(e.to_string())),
+        // Only a clear word means that it is gone.
+        Err(Trouble::Refused(why)) => Err(Trouble::Away(why)),
+        Err(why) => Err(why),
+    }
+}
+
+/// When a program is over, Herdr puts a shell in its place under the same address. So its process counts.
+pub fn look(address: &str, pid: i64) -> Result<Look, Trouble> {
+    let tab = get(address)?;
+    if tab["state"] != "live" || tab["pid"] != pid {
+        return Err(Trouble::Gone);
+    }
+    let word = |key: &str| tab["status"][key].as_str().unwrap_or("").to_string();
+    Ok(Look {
+        state: word("state"),
+        said: word("msg"),
+        turn: tab["turn"].as_u64().unwrap_or(0),
+    })
+}
+
+/// Types a message to the agent and sends it. Herdr waits while the user is typing there.
+pub fn write(address: &str, text: &str) -> Result<(), Trouble> {
+    core(&["send", address, text], 100).map(|_| ())
+}
+
+/// Its screen, with what has scrolled away.
+pub fn read(address: &str, seconds: u64) -> Result<String, Trouble> {
+    core(&["read", address, "--lines", "1000"], seconds)
+}
+
+fn kill(address: &str) -> Result<(), Trouble> {
+    core(&["kill", address], 10).map(|_| ())
+}
+
+/// Ends the programs in these tabs. False: Herdr was away for too long, and some may live on.
+pub fn close(addresses: &[&str]) -> bool {
+    let close = |address: &str| {
+        let began = Instant::now();
+        while let Err(Trouble::Away(_)) = kill(address) {
+            if began.elapsed() > Duration::from_secs(10) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        true
+    };
+    std::thread::scope(|scope| {
+        let all: Vec<_> = addresses
+            .iter()
+            .map(|a| scope.spawn(move || close(a)))
+            .collect();
+        all.into_iter().all(|one| one.join().unwrap_or(false))
+    })
+}
+
+/// What a space and a tab are called. Names belong to the window: while it is closed this fails, and they stay as Herdr makes them.
+pub fn name(space: String, title: String, tab: String, step: String) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500)); // the window has to see the tab first
+        let app = installed("PIPEFLOWS_APP", "herdr-app");
+        for (what, id, name) in [("space", space, title), ("tab", tab, step)] {
+            let what = format!("{what}.rename");
+            let which = json!({"id": id, "name": name}).to_string();
+            let _ = call(&app, &["do", &what, &which], 20);
+        }
+    });
+}

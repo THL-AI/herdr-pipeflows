@@ -1,0 +1,147 @@
+//! What the commands leave for the service. A command looks whether it makes sense and puts a file into the inbox,
+//! so nothing is lost while the service is down.
+
+use crate::command::as_text;
+use crate::folders;
+use crate::job::{Job, now};
+use crate::json::{self, list, text};
+use crate::state;
+use serde_json::{Value, json};
+use std::io::Read;
+
+pub fn send(command: &Value) -> Result<(), String> {
+    let time = (now() * 1e6) as u64;
+    let name = format!("{time}-{}.json", std::process::id());
+    json::write(&folders::home().join("inbox").join(name), command)
+}
+
+pub fn the_job(id: &str) -> Result<Job, String> {
+    let file = folders::job_file(id);
+    if !json::fits(id, "[a-z0-9-]+") || !file.exists() {
+        return Err(format!("there is no job {id}"));
+    }
+    json::read(&file).and_then(|j| serde_json::from_value(j).map_err(|e| e.to_string()))
+}
+
+/// Refuses in the tab of an agent what only the user may do.
+pub fn only_the_user() -> Result<(), String> {
+    let Ok(here) = std::env::var("HC_TERMINAL_ID") else {
+        return Ok(());
+    };
+    let is_agent = |j: &Job| j.tabs.values().any(|t| t.address == here);
+    if state::jobs().values().any(is_agent) {
+        return Err(
+            "Only the user does this. Hand in your result, or ask with `hand-in ... ask`.".into(),
+        );
+    }
+    Ok(())
+}
+
+/// `pipeflows answer`.
+pub fn answer(id: &str, card: &str, choice: &str, note: &str) -> Result<String, String> {
+    only_the_user()?;
+    let job = the_job(id)?;
+    let open = job.card.filter(|c| c["id"].as_u64() == card.parse().ok());
+    let open = open.ok_or("This card is already answered.")?;
+    if !list(&open, "options").iter().any(|o| o["choice"] == choice) {
+        return Err("Not an answer to this card.".into());
+    }
+    send(&json!({"cmd": "answer", "job": id, "card": open["id"], "choice": choice, "note": note}))?;
+    Ok(String::new())
+}
+
+/// The input of an agent for the step that it works on.
+fn from_agent(id: &str, ticket: u64) -> Result<String, String> {
+    if !the_job(id)?.takes(ticket) {
+        return Err("This step is over. Stop here.".into());
+    }
+    let mut input = vec![];
+    let read = std::io::stdin().read_to_end(&mut input);
+    read.map_err(|e| format!("cannot read the input: {e}"))?;
+    let input = as_text(&input).trim().to_string();
+    if input.is_empty() {
+        return Err("The input is empty.".into());
+    }
+    Ok(input)
+}
+
+/// `pipeflows hand-in`.
+pub fn hand_in(id: &str, ticket: u64, outcome: &str, summary: &str) -> Result<String, String> {
+    let text = from_agent(id, ticket)?;
+    send(
+        &json!({"cmd": "hand-in", "job": id, "ticket": ticket, "outcome": outcome, "summary": summary, "text": text}),
+    )?;
+    Ok("Handed in. Stop here.".into())
+}
+
+/// `pipeflows plan`.
+pub fn plan(id: &str, ticket: u64) -> Result<String, String> {
+    let plan = checklist(&from_agent(id, ticket)?);
+    if plan.len() < 2 {
+        return Err("Write at least two lines like: [ ] item".into());
+    }
+    send(&json!({"cmd": "plan", "job": id, "ticket": ticket, "plan": plan}))?;
+    Ok("Shown. Go on.".into())
+}
+
+/// The items of a checklist, each with its mark.
+fn checklist(text: &str) -> Vec<(String, String)> {
+    let item = |line: &str| {
+        let line = line.trim_start().trim_start_matches(['-', '*']);
+        let (mark, item) = line.trim_start().strip_prefix('[')?.split_once(']')?;
+        let mark = mark.to_lowercase();
+        let item: String = item.trim().chars().take(120).collect();
+        ([" ", ">", "x"].contains(&mark.as_str()) && !item.is_empty()).then_some((mark, item))
+    };
+    text.lines().filter_map(item).collect()
+}
+
+/// The parts of what an agent has handed in.
+pub struct Parts {
+    pub result: String,
+    /// What the user reads on a card.
+    pub brief: String,
+    /// What the whole job is about.
+    pub about: String,
+}
+
+pub fn parts(command: &Value) -> Parts {
+    let mut parts = Parts {
+        result: String::new(),
+        brief: String::new(),
+        about: String::new(),
+    };
+    let mut part = &mut parts.result;
+    for line in text(command, "text").lines() {
+        let words = line.trim_matches(['-', ' ']).to_lowercase();
+        match words.as_str() {
+            "for the user" if line.starts_with("---") => part = &mut parts.brief,
+            "what this is about" if line.starts_with("---") => part = &mut parts.about,
+            _ => {
+                part.push_str(line);
+                part.push('\n');
+            }
+        }
+    }
+    for part in [&mut parts.result, &mut parts.brief, &mut parts.about] {
+        *part = part.trim().into();
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checklist_and_the_parts_of_a_result() {
+        let plan = checklist("My plan:\n- [X] one\n  [>] two \n[ ]\n[?] x\n[ ] three");
+        let plan: Vec<String> = plan.iter().map(|(m, i)| format!("{m}{i}")).collect();
+        assert_eq!(plan, ["xone", ">two", " three"]);
+
+        let text = "a\n---\nb\n--- What this is about ---\nthe LED\n--- for the user ---\n- new\n";
+        let parts = parts(&json!({"text": text}));
+        assert_eq!(parts.result, "a\n---\nb");
+        assert_eq!((&*parts.about, &*parts.brief), ("the LED", "- new"));
+    }
+}

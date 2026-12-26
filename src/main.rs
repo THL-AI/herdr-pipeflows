@@ -1,11 +1,16 @@
+mod agent;
 mod check;
 mod command;
 mod copy;
 mod draw;
 mod folders;
+mod herdr;
+mod inbox;
 mod job;
 mod json;
+mod numbers;
 mod pipeline;
+mod prompt;
 mod rehearse;
 mod service;
 mod state;
@@ -22,12 +27,17 @@ pipeflows start --file FILE [--from STEP] [--set NAME=TEXT]... [TEXT]
                                begins a job and prints its id; TEXT is the first input, and after -- it may begin with a dash
 pipeflows status               what the service does, for people
 pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
-pipeflows numbers --file FILE --json
-                               what a pipeline takes, as JSON; not yet for one with finished jobs
+pipeflows answer JOB CARD CHOICE [NOTE]
+                               answers a card
+pipeflows numbers --file FILE [--last N] [--job JOB] --json
+                               what a pipeline takes, as JSON: the average of its last finished jobs, or one job; prices not yet
 pipeflows check FILE           what is wrong in a pipeline file or a timers.json; draws it and remembers its project
 pipeflows rehearse ...         tries the commands of a pipeline on a copy of the project; alone it says how
 pipeflows list                 every pipeline of every known project, as JSON
-pipeflows unseen --file FILE   what is in the folder of the user and a new job would not see, as JSON";
+pipeflows unseen --file FILE   what is in the folder of the user and a new job would not see, as JSON
+pipeflows hand-in JOB TICKET done|failed|ask SUMMARY
+                               for agents: ends the step, with its result as input
+pipeflows plan JOB TICKET      for agents: shows the checklist in the input";
 
 /// The exit codes are those of INTERFACE.md: 0 done, 1 refused, 2 wrong usage.
 fn main() -> ExitCode {
@@ -41,7 +51,7 @@ fn main() -> ExitCode {
         ["serve"] => service::serve(),
         ["wake"] => wake(),
         ["start", ref rest @ ..] => match start(rest) {
-            Some(o) => job::start(&o),
+            Some(o) => inbox::only_the_user().and_then(|()| job::start(&o)),
             None => return wrong_usage(),
         },
         ["status"] => state::status(),
@@ -49,10 +59,29 @@ fn main() -> ExitCode {
             Ok(n) => state::past(project, n),
             Err(_) => return wrong_usage(),
         },
-        ["numbers", "--file", file, "--json"] => state::numbers(Path::new(file)),
+        ["numbers", ref rest @ ..] => match numbers(rest) {
+            Some(o) => numbers::numbers(&o),
+            None => return wrong_usage(),
+        },
+        ["answer", job, card, choice] => inbox::answer(job, card, choice, ""),
+        ["answer", job, card, choice, note] => inbox::answer(job, card, choice, note),
+        [
+            "hand-in",
+            job,
+            ticket,
+            outcome @ ("done" | "failed" | "ask"),
+            summary,
+        ] => match ticket.parse() {
+            Ok(ticket) => inbox::hand_in(job, ticket, outcome, summary),
+            Err(_) => return wrong_usage(),
+        },
+        ["plan", job, ticket] => match ticket.parse() {
+            Ok(ticket) => inbox::plan(job, ticket),
+            Err(_) => return wrong_usage(),
+        },
         // Known, so that they are refused and not called wrong usage.
-        ["cancel", job] => Err(job::refuse(job, "cancel a job")),
-        ["answer", job, _, _] | ["answer", job, _, _, _] => Err(job::refuse(job, "answer a card")),
+        ["cancel", job] => inbox::the_job(job)
+            .and_then(|_| Err("this version cannot cancel a job yet, only by its card".into())),
         ["timer", _, "on" | "off"] => Err("this version cannot turn on a timer yet".into()),
         ["hook", _, ..] => Err("this version cannot pull a hook yet".into()),
         ["check", file] => check::check(Path::new(file)),
@@ -109,6 +138,27 @@ fn start<'a>(words: &[&'a str]) -> Option<job::Start<'a>> {
     }
     o.text = texts.first().copied().unwrap_or("");
     (!o.file.is_empty() && texts.len() < 2).then_some(o)
+}
+
+/// The words after `numbers`. None: they make no sense.
+fn numbers<'a>(words: &[&'a str]) -> Option<numbers::Asked<'a>> {
+    let (mut file, mut last, mut job, mut is_json) = (None, 20, None, false);
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "--file" => file = Some(Path::new(words.next()?)),
+            "--last" => last = words.next()?.parse().ok()?,
+            "--job" => job = Some(words.next()?),
+            "--json" => is_json = true,
+            _ => return None,
+        }
+    }
+    is_json.then_some(())?;
+    Some(numbers::Asked {
+        file: file?,
+        last,
+        job,
+    })
 }
 
 /// Starts the service, or starts it again. It has to be installed.

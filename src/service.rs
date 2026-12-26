@@ -1,33 +1,48 @@
 //! `pipeflows serve`: the only one that changes jobs. It takes commands from the inbox, runs the steps and writes the state.
 
+use crate::agent::{Agent, Need, News};
 use crate::command::{self, Answer, Task};
+use crate::inbox::{self, Parts};
 use crate::job::{Job, Outcome, Run, Status, clip, now};
-use crate::{copy, folders, job, json, state};
+use crate::json::{has, list, text, texts};
+use crate::{copy, folders, herdr, job, json, state};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Set by the signals that end the service.
 static ENDING: AtomicBool = AtomicBool::new(false);
 
 const TICK: Duration = Duration::from_millis(500);
 
+/// The numbers of INTERFACE.md, "Settings".
+#[derive(Clone, Copy)]
 pub struct Settings {
     pub max_parallel: u64,
-    step_minutes: f64,
+    pub step_minutes: f64,
+    pub silent_minutes: f64,
+    pub quiet_seconds: f64,
+    pub poll_seconds: f64,
+    limit_minutes: f64,
 }
 
 /// A step that runs now.
 pub struct Running {
-    pub start: f64,
     pub log: PathBuf,
+    /// The last words of its agent.
+    pub said: String,
     stop: Arc<AtomicBool>,
+    go: Arc<AtomicBool>,
 }
+
+/// What the thread of a run says: the id of its job, its ticket, and the news.
+type Message = (String, u64, News);
 
 struct Service {
     settings: Settings,
@@ -36,11 +51,13 @@ struct Service {
     /// The jobs as they are on the disk.
     saved: BTreeMap<String, Job>,
     running: HashMap<String, Running>,
+    /// The subscription limit is reached: nothing starts before this time.
+    until: f64,
     feed: Vec<Value>,
     /// What stands in `state.json` but its time, and when it was written.
     shown: (Value, f64),
-    sender: Sender<(String, Answer)>,
-    answers: Receiver<(String, Answer)>,
+    sender: Sender<Message>,
+    messages: Receiver<Message>,
 }
 
 pub fn serve() -> Result<String, String> {
@@ -57,16 +74,20 @@ pub fn serve() -> Result<String, String> {
         // SAFETY: all that the handler does is to set an atomic.
         unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
     }
-    let mut result = Ok(());
+    let mut result = service.tick(Duration::ZERO, true);
     while result.is_ok() && !ENDING.load(Ordering::Relaxed) {
-        result = service.tick();
+        result = service.tick(TICK, true);
     }
-    // Commands do not outlive the service. The next one runs their steps again.
+    // Commands do not outlive the service. The next one runs their steps again. Agents do, and the next one finds them.
     for run in service.running.values() {
         run.stop.store(true, Ordering::Relaxed);
     }
-    while !service.running.is_empty() {
-        service.settle(Duration::MAX);
+    let asked = Instant::now();
+    let is_late = || asked.elapsed() > Duration::from_secs(10);
+    // Herdr may not answer the thread of an agent. Nobody has to wait for that.
+    while (service.running.keys()).any(|id| !service.jobs[id].is_by_agent() || !is_late()) {
+        let ended = service.tick(Duration::from_millis(100), false);
+        result = result.and(ended);
     }
     result.and(service.save()).map(|()| String::new())
 }
@@ -79,78 +100,159 @@ fn settings() -> Result<Settings, String> {
         return Err(wrong("it must hold an object"));
     }
     let max_parallel = all.get("maxParallel").map_or(Some(1), Value::as_u64);
-    let step_minutes = all.get("stepMinutes").map_or(Some(90.0), Value::as_f64);
+    let number = |name: &str, without: f64| {
+        let n = all.get(name).map_or(Some(without), Value::as_f64);
+        n.filter(|n| *n > 0.0)
+            .ok_or(wrong(&format!("`{name}` must be a number above 0")))
+    };
     Ok(Settings {
         max_parallel: max_parallel
             .filter(|n| (1..=9).contains(n))
             .ok_or(wrong("`maxParallel` must be 1 to 9"))?,
-        step_minutes: step_minutes
-            .filter(|n| *n > 0.0)
-            .ok_or(wrong("`stepMinutes` must be a number above 0"))?,
+        step_minutes: number("stepMinutes", 90.0)?,
+        silent_minutes: number("silentMinutes", 20.0)?,
+        quiet_seconds: number("quietSeconds", 10.0)?,
+        poll_seconds: number("pollSeconds", 1.0)?,
+        limit_minutes: number("limitMinutes", 30.0)?,
     })
+}
+
+/// What the next service has to know beside the jobs.
+fn control() -> PathBuf {
+    folders::home().join("control.json")
+}
+
+fn option(choice: &str, label: &str) -> Value {
+    json!({"choice": choice, "label": label})
+}
+
+/// One that takes a text.
+fn with_note(choice: &str, label: &str) -> Value {
+    json!({"choice": choice, "label": label, "note": true})
 }
 
 impl Service {
     fn load() -> Result<Service, String> {
         let feed = json::read_or(&folders::home().join("events.json"), json!([]))?;
+        let control = json::read_or(&control(), json!({}))?;
         let mut jobs = state::jobs();
         state::retain_shown(&mut jobs);
         let saved = jobs.clone();
-        for job in jobs.values_mut().filter(|j| j.status == Status::Working) {
-            // The service before this one had no time to end well.
-            job.status = Status::Queued;
+        let mut at_work = vec![];
+        for job in jobs.values_mut().filter(|j| j.is_running()) {
+            job.close_card(); // it comes again when the agent still needs the user
+            let tab = job.tabs.get(text(&job.steps[job.at], "id"));
+            if job.is_by_agent() && tab.is_some_and(|t| job.has_its_work(t)) {
+                // Agents live in Herdr and not in the service: this one went on without it.
+                job.status = Status::Working;
+                at_work.push(job.id.clone());
+            } else {
+                // The service before this one had no time to end well.
+                job.status = Status::Queued;
+            }
         }
-        let (sender, answers) = mpsc::channel();
-        Ok(Service {
+        let (sender, messages) = mpsc::channel();
+        let mut service = Service {
             settings: settings()?,
             jobs,
             saved,
             running: HashMap::new(),
+            until: control["until"].as_f64().unwrap_or(0.0),
             feed: feed.as_array().cloned().unwrap_or_default(),
             shown: (Value::Null, 0.0),
             sender,
-            answers,
-        })
+            messages,
+        };
+        for id in at_work {
+            let job = service.jobs[&id].clone();
+            service.run(&job);
+        }
+        Ok(service)
     }
 
-    fn tick(&mut self) -> Result<(), String> {
+    /// Waits so long for a run that has something to say, and moves all jobs on.
+    fn tick(&mut self, wait: Duration, starts: bool) -> Result<(), String> {
+        let message = self.messages.recv_timeout(wait);
+        // An agent may hand in and be gone in the same moment. So its result, which is here by now, comes before that news.
         let taken = self.inbox();
+        if let Ok(message) = message {
+            self.hear(message);
+        }
         self.calls();
-        self.launch();
+        self.ask();
+        if starts {
+            self.launch()?;
+        }
         self.save()?;
         // Only now, or a crash could lose what they said.
         for file in taken {
             fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         }
-        self.settle(TICK);
         Ok(())
     }
 
-    /// Does what the commands say, the oldest first, and returns their files.
+    /// Does what the commands say, the oldest first, and returns the files that are done with.
     fn inbox(&mut self) -> Vec<PathBuf> {
-        let files = folders::files(&folders::home().join("inbox"));
-        for file in &files {
+        let mut files = folders::files(&folders::home().join("inbox"));
+        files.retain(|file| {
             let done = json::read(file).and_then(|c| self.obey(&c));
-            if let Err(why) = done {
+            done.unwrap_or_else(|why| {
                 eprintln!("{}: {why}", file.display());
-            }
-        }
+                true
+            })
+        });
         files
     }
 
-    fn obey(&mut self, command: &Value) -> Result<(), String> {
-        if command["cmd"] != "start" {
-            return Err(format!("unknown command {}", command["cmd"]));
+    /// False: it is too early for this command, and it stays in the inbox.
+    fn obey(&mut self, command: &Value) -> Result<bool, String> {
+        let what = text(command, "cmd");
+        if what == "start" {
+            let job = serde_json::from_value(command["job"].clone()).map_err(|e| e.to_string())?;
+            self.begin(job);
+            return Ok(true);
         }
-        let job: Job = serde_json::from_value(command["job"].clone()).map_err(|e| e.to_string())?;
+        let id = text(command, "job");
+        let mut job = self.jobs.get(id).cloned().ok_or("there is no such job")?;
+        match what {
+            "answer" => {
+                let card = job.card.as_ref().filter(|c| c["id"] == command["card"]);
+                let options = list(card.ok_or("this card is already answered")?, "options");
+                let mut options = options.iter().cloned();
+                let option = options.find(|o| o["choice"] == command["choice"]);
+                let option = option.ok_or("this is no answer to the card")?;
+                self.answer(&mut job, &option, text(command, "note").trim());
+            }
+            "hand-in" | "plan" => {
+                if !job.takes(command["ticket"].as_u64().unwrap_or(0)) {
+                    return Err("this step is over".into());
+                }
+                let tab = job.tabs.get(text(&job.steps[job.at], "id"));
+                if self.running.contains_key(id) && !tab.is_some_and(|t| job.has_its_work(t)) {
+                    // The agent was faster than the news of the tab where it is.
+                    return Ok(false);
+                }
+                if what == "hand-in" {
+                    self.handed_in(&mut job, command)?;
+                } else {
+                    let plan = serde_json::from_value(command["plan"].clone());
+                    job.plan = plan.map_err(|e| e.to_string())?;
+                }
+            }
+            _ => return Err(format!("unknown command {what}")),
+        }
+        self.jobs.insert(job.id.clone(), job);
+        Ok(true)
+    }
+
+    fn begin(&mut self, job: Job) {
         if folders::job_file(&job.id).exists() {
-            return Ok(()); // taken by a service that crashed before it could remove the command
+            return; // taken by a service that crashed before it could remove the command
         }
-        let title = json::text(&job.steps[job.at], "title");
+        let title = text(&job.steps[job.at], "title");
         let text = format!("Started {} from {title}", job.pipeline);
         self.tell(&job, &text, "plain");
         self.jobs.insert(job.id.clone(), job);
-        Ok(())
     }
 
     fn tell(&mut self, job: &Job, text: &str, level: &str) {
@@ -159,17 +261,16 @@ impl Service {
         self.feed.truncate(200);
     }
 
-    /// Starts the pipelines that are called, and goes on with the caller when one is done.
+    /// Starts the pipelines that are called, and goes on with the caller when one is over.
     fn calls(&mut self) {
         let mut calling: Vec<Job> = self.jobs.values().cloned().collect();
         calling.retain(|j| j.status == Status::Calling);
         for mut job in calling {
             let step = job.steps[job.at].clone();
-            let (id_of_step, title) = (json::text(&step, "id"), json::text(&step, "title"));
+            let (id_of_step, title) = (text(&step, "id"), text(&step, "title"));
             match job.child(&self.jobs).cloned() {
                 None => {
-                    // Always the same id, so that a crash between two writes cannot start it twice.
-                    let id = format!("{}-{id_of_step}", job.id);
+                    let id = job.id_of_child();
                     match job::call(&job, id.clone()) {
                         Ok(child) => {
                             let text = format!("{title} started, by {}", child.pipeline);
@@ -183,15 +284,29 @@ impl Service {
                         }
                     }
                 }
-                Some(child) if child.status == Status::Done => {
+                Some(child) if child.is_over() => {
+                    let (outcome, end) = match child.refused {
+                        None => (Outcome::Done, "done"),
+                        Some(_) => (Outcome::Failed, "did not finish its work"),
+                    };
                     job.runs.push(Run {
                         step: id_of_step.into(),
-                        outcome: Outcome::Done,
-                        summary: format!("{}: done", child.pipeline),
+                        outcome,
+                        summary: format!("{}: {end}", child.pipeline),
                         start: child.created,
                         end: child.since,
+                        waited: child.waited(&self.jobs),
                     });
-                    self.go_on(&mut job, "", child.answer());
+                    match &child.refused {
+                        None => self.go_on(&mut job, "", child.answer()),
+                        Some(why) if has(&step, "else") => {
+                            self.go_on(&mut job, "else", why.clone());
+                        }
+                        Some(why) => {
+                            let ask = format!("{title} did not finish its work. Start it again?");
+                            self.stuck(&mut job, &ask, why);
+                        }
+                    }
                 }
                 Some(_) => {}
             }
@@ -199,108 +314,444 @@ impl Service {
         }
     }
 
+    /// A step for the user becomes a card at once and takes no place.
+    fn ask(&mut self) {
+        let mut asking: Vec<Job> = self.jobs.values().cloned().collect();
+        asking.retain(|j| j.status == Status::Queued && j.steps[j.at]["kind"] == "human");
+        for mut job in asking {
+            let step = job.steps[job.at].clone();
+            let needs = texts(&step, "needs");
+            let given = needs.iter().filter_map(|n| Some((n, job.results.get(*n)?)));
+            let why: Vec<String> = given.map(|(n, t)| format!("## {n}\n\n{t}")).collect();
+            let why = why.join("\n\n");
+            let mut said = vec![];
+            for s in &job.steps[..job.at] {
+                let gives = text(s, "gives");
+                if let Some(brief) = job.briefs.get(gives).filter(|_| needs.contains(&gives)) {
+                    said.push(format!("**{}**\n\n{brief}", text(s, "title")));
+                }
+            }
+            let said = if said.is_empty() {
+                clip(&why, 1500)
+            } else {
+                said.join("\n\n")
+            };
+            let mut yes = option("yes", "Yes");
+            yes["primary"] = json!(true);
+            let no = if has(&step, "back") {
+                with_note("no", "No, send it back")
+            } else {
+                option("no", "No")
+            };
+            self.card(
+                &mut job,
+                "ok",
+                text(&step, "ask"),
+                &why,
+                vec![yes, no],
+                ("What was done", &said),
+            );
+            if let Some(card) = &mut job.card {
+                card["try"] = json!(has(&step, "try"));
+            }
+            self.jobs.insert(job.id.clone(), job);
+        }
+    }
+
     /// Starts what has a place. What was started first is finished first.
-    fn launch(&mut self) {
+    fn launch(&mut self) -> Result<(), String> {
+        if now() < self.until {
+            return Ok(());
+        }
         let mut queued: Vec<Job> = self.jobs.values().cloned().collect();
         queued.retain(|j| j.status == Status::Queued);
         // A called pipeline is as old as the job that the user started.
         let age = |j: &Job| self.jobs.get(&j.root).unwrap_or(j).created;
         queued.sort_by(|a, b| age(a).total_cmp(&age(b)));
-        let free = (self.settings.max_parallel as usize).saturating_sub(self.running.len());
+        // An agent that waits for the user takes no place.
+        let is_working = |id: &&String| self.jobs[*id].status == Status::Working;
+        let taken = self.running.keys().filter(is_working).count();
+        let free = (self.settings.max_parallel as usize).saturating_sub(taken);
         for mut job in queued.into_iter().take(free) {
             job.status = Status::Working;
             job.since = now();
-            let stop = Arc::new(AtomicBool::new(false));
-            let run = Running {
-                start: job.since,
-                log: command::log(&job),
-                stop: stop.clone(),
-            };
-            self.running.insert(job.id.clone(), run);
-            let task = Task::new(&job, self.settings.step_minutes, stop);
-            let (id, sender) = (job.id.clone(), self.sender.clone());
-            std::thread::spawn(move || sender.send((id, task.run())));
-            let title = json::text(&job.steps[job.at], "title");
+            (job.begun, job.held) = (now(), 0.0);
+            job.ticket += 1;
+            job.plan.clear();
+            // An agent looks into this file when it hands in, so it has to be there first.
+            json::write(&folders::job_file(&job.id), &json!(job))?;
+            self.saved.insert(job.id.clone(), job.clone());
+            self.run(&job);
+            let title = text(&job.steps[job.at], "title");
             self.tell(&job, &format!("{title} started"), "plain");
             self.jobs.insert(job.id.clone(), job);
         }
+        Ok(())
     }
 
-    /// Waits so long for a step that is over, and moves its job on.
-    fn settle(&mut self, wait: Duration) {
-        let Ok((id, answer)) = self.answers.recv_timeout(wait) else {
+    /// Runs the step of a job in a thread of its own. When its agent is at work already, that only watches it.
+    fn run(&mut self, job: &Job) {
+        let (stop, go) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let run = Running {
+            log: command::log(job),
+            said: String::new(),
+            stop: stop.clone(),
+            go: go.clone(),
+        };
+        self.running.insert(job.id.clone(), run);
+        let task = Task::new(job, self.settings.step_minutes, stop.clone());
+        let (id, ticket, sender) = (job.id.clone(), job.ticket, self.sender.clone());
+        // Nobody listens any more when the service ends.
+        let tell = move |news| _ = sender.send((id.clone(), ticket, news));
+        if job.is_by_agent() {
+            let knows_about = !self.about(job).is_empty();
+            let agent = Agent::new(
+                task,
+                job,
+                knows_about,
+                self.settings,
+                (stop, go),
+                tell.clone(),
+            );
+            std::thread::spawn(move || tell(agent.run()));
+        } else {
+            std::thread::spawn(move || tell(News::Over(task.run())));
+        }
+    }
+
+    /// Does what the news of a run mean for its job.
+    fn hear(&mut self, (id, ticket, news): Message) {
+        let job = self.jobs.get(&id).filter(|j| j.ticket == ticket);
+        let (Some(mut job), Some(run)) = (job.cloned(), self.running.get_mut(&id)) else {
+            return; // the service is done with this run
+        };
+        match news {
+            News::Tab(tab) => {
+                let step = text(&job.steps[job.at], "id").to_string();
+                job.tabs.insert(step, tab);
+            }
+            News::Said(words) => run.said = words,
+            News::Need(need) => self.attend(&mut job, need),
+            News::Over(answer) => {
+                self.close_run(&mut job, answer.outcome, &answer.summary);
+                self.over(&mut job, answer);
+            }
+            News::Left => _ = self.running.remove(&id),
+        }
+        self.jobs.insert(id, job);
+    }
+
+    /// An agent that needs the user becomes a card, and stops being one as soon as it goes on.
+    fn attend(&mut self, job: &mut Job, need: Option<Need>) {
+        job.close_card();
+        job.status = Status::Working;
+        if let Some(need) = need {
+            let mut options = vec![];
+            if need.kind == "late" {
+                options.push(option("go", "Let it go on"));
+                options[0]["primary"] = json!(true);
+            }
+            let why = "Open its tab to see what it does.";
+            self.card(
+                job,
+                need.kind,
+                &need.ask,
+                why,
+                options,
+                ("Where it is", why),
+            );
+        }
+    }
+
+    /// The run is over: its thread is not needed any more, and it goes into the list.
+    fn close_run(&mut self, job: &mut Job, outcome: Outcome, summary: &str) {
+        let Some(run) = self.running.remove(&job.id) else {
             return;
         };
-        let (Some(run), Some(mut job)) = (self.running.remove(&id), self.jobs.remove(&id)) else {
-            return;
-        };
-        let step = job.steps[job.at].clone();
-        let (id_of_step, title) = (json::text(&step, "id"), json::text(&step, "title"));
+        run.stop.store(true, Ordering::Relaxed);
+        job.close_card();
+        let step = text(&job.steps[job.at], "id");
+        if job.is_by_agent()
+            && let Some(tab) = job.tabs.get(step).filter(|t| job.has_its_work(t))
+            && let Ok(screen) = herdr::read(&tab.address, 5)
+            && let Ok(mut log) = File::options().append(true).create(true).open(&run.log)
+        {
+            let _ = log.write_all(screen.as_bytes());
+        }
         job.runs.push(Run {
-            step: id_of_step.into(),
-            outcome: answer.outcome,
-            summary: answer.summary.clone(),
-            start: run.start,
+            step: step.into(),
+            outcome,
+            summary: summary.into(),
+            start: job.begun,
             end: now(),
+            waited: job.held,
         });
+    }
+
+    /// What an agent has handed in. While its card asks something, the user has answered in the tab instead.
+    fn handed_in(&mut self, job: &mut Job, command: &Value) -> Result<(), String> {
+        let outcome = serde_json::from_value(command["outcome"].clone());
+        let outcome: Outcome = outcome.map_err(|e| e.to_string())?;
+        let Parts {
+            result,
+            brief,
+            about,
+        } = inbox::parts(command);
+        let mut summary: String = text(command, "summary").trim().chars().take(160).collect();
+        if summary.is_empty() {
+            summary = format!(
+                "{}: {}",
+                text(&job.steps[job.at], "title"),
+                text(command, "outcome")
+            );
+        }
+        self.close_run(job, outcome, &summary);
+        job.close_card();
+        if !about.is_empty() {
+            let about = clip(&about, 1200);
+            // It is one thing for the whole job, whichever pipeline has found it out.
+            match self.jobs.get_mut(&job.root) {
+                Some(root) if job.id != job.root => root.about = about,
+                _ => job.about = about,
+            }
+        }
+        if !brief.is_empty() {
+            let gives = text(&job.steps[job.at], "gives").to_string();
+            job.briefs.insert(gives, clip(&brief, 3000));
+        }
+        let text = clip(&result, 20_000);
+        self.over(
+            job,
+            Answer {
+                outcome,
+                text,
+                summary,
+            },
+        );
+        Ok(())
+    }
+
+    /// What the whole job is about, or "" when no agent has said it yet.
+    fn about<'a>(&'a self, job: &'a Job) -> &'a str {
+        if job.id == job.root {
+            return &job.about;
+        }
+        self.jobs.get(&job.root).map_or("", |root| &root.about)
+    }
+
+    /// Moves a job on whose step has ended so.
+    fn over(&mut self, job: &mut Job, answer: Answer) {
+        let step = job.steps[job.at].clone();
+        let title = text(&step, "title");
+        let tab = job.tabs.get(text(&step, "id"));
+        let had_its_work = job.is_by_agent() && tab.is_some_and(|t| job.has_its_work(t));
         job.since = now();
         job.status = Status::Queued;
         match answer.outcome {
             Outcome::Stopped => {}
+            Outcome::Limit => {
+                self.until = now() + self.settings.limit_minutes * 60.0;
+                job.interrupted |= had_its_work;
+                let text = "The subscription limit is reached, everything waits";
+                self.tell(job, text, "back");
+            }
             Outcome::Error => {
                 job.errors += 1;
+                job.interrupted |= had_its_work;
                 if job.errors < 2 {
                     let text = format!("{title} broke off, trying once more: {}", answer.summary);
-                    self.tell(&job, &text, "back");
+                    self.tell(job, &text, "back");
                 } else {
                     let ask = format!("{title} broke off twice. Try again?");
-                    self.stuck(&mut job, &ask, &answer.text);
+                    self.stuck(job, &ask, &answer.text);
                 }
             }
-            Outcome::Failed if json::has(&step, "else") => {
-                self.tell(&job, &answer.summary, "back");
-                self.go_on(&mut job, "else", answer.text);
+            Outcome::Ask => {
+                let mut reply = with_note("reply", "Send the answer");
+                reply["primary"] = json!(true);
+                let said = ("What it asks about", &*clip(&answer.text, 3000));
+                self.card(
+                    job,
+                    "question",
+                    &answer.summary,
+                    &answer.text,
+                    vec![reply],
+                    said,
+                );
+            }
+            Outcome::Failed if has(&step, "back") => {
+                self.send_back(job, answer.text, &answer.summary, false);
+            }
+            Outcome::Failed if has(&step, "else") => {
+                self.tell(job, &answer.summary, "back");
+                self.go_on(job, "else", answer.text);
             }
             Outcome::Failed => {
                 let ask = format!("{title} did not work out. Try again?");
-                self.stuck(&mut job, &ask, &answer.text);
+                self.stuck(job, &ask, &answer.text);
             }
             Outcome::Done => {
-                self.tell(&job, &answer.summary, "good");
-                self.go_on(&mut job, "", answer.text);
+                self.tell(job, &answer.summary, "good");
+                self.go_on(job, "", answer.text);
             }
         }
-        self.jobs.insert(id, job);
+    }
+
+    /// What the user has said to a card.
+    fn answer(&mut self, job: &mut Job, option: &Value, note: &str) {
+        let step = job.steps[job.at].clone();
+        let and = |before: &str| {
+            if note.is_empty() {
+                String::new()
+            } else {
+                format!("{before}{note}")
+            }
+        };
+        let said = format!("You: {}{}", text(option, "label"), and(". "));
+        self.tell(job, &said, "you");
+        if option["choice"] == "go" {
+            // The thread asks again if it takes as long once more.
+            if let Some(run) = self.running.get(&job.id) {
+                run.go.store(true, Ordering::Relaxed);
+            }
+            return self.attend(job, None);
+        }
+        job.close_card();
+        match text(option, "choice") {
+            "yes" => self.go_on(
+                job,
+                "",
+                format!("The user said yes.{}", and(" They added: ")),
+            ),
+            "no" => {
+                let why = format!("The user said no.{}", and(" They said: "));
+                if has(&step, "back") {
+                    let short = if note.is_empty() { "You said no" } else { note };
+                    self.send_back(job, why, short, true);
+                } else if has(&step, "else") {
+                    self.go_on(job, "else", why);
+                } else {
+                    job.refused = Some(why);
+                    self.finish(job, Status::Done);
+                }
+            }
+            "cancel" => {
+                self.close_run(job, Outcome::Stopped, "Cancelled");
+                let title = text(&step, "title");
+                let why = format!("The user cancelled it at the step {title}.");
+                job.refused = Some(why);
+                self.finish(job, Status::Cancelled);
+            }
+            _ => {
+                // `again` or `reply`: the step runs once more. A word from the user is a new beginning.
+                job.tries.remove(text(&step, "id"));
+                job.errors = 0;
+                job.interrupted = false;
+                job.reply = if note.is_empty() {
+                    "Try again.".into()
+                } else {
+                    note.into()
+                };
+                job.arrive();
+            }
+        }
     }
 
     /// The step is over with this result, by its usual way or by `else`, which always leads to the end.
     fn go_on(&mut self, job: &mut Job, way: &str, result: String) {
         let step = &job.steps[job.at];
-        let (id, gives) = (json::text(step, "id"), json::text(step, "gives"));
+        let (id, gives) = (text(step, "id"), text(step, "gives"));
         job.passed.insert(id.into(), way.into());
         job.results.insert(gives.into(), result);
+        self.move_to(
+            job,
+            if way == "else" {
+                usize::MAX
+            } else {
+                job.at + 1
+            },
+        );
+    }
+
+    /// Goes to the step with this index, or ends the job when there is none. What was said about the last step does not count any more.
+    fn move_to(&mut self, job: &mut Job, at: usize) {
         job.errors = 0;
-        job.at = if way == "else" {
-            job.steps.len()
-        } else {
-            job.at + 1
-        };
+        job.interrupted = false;
+        job.reply.clear();
+        job.at = at.min(job.steps.len());
         if job.at < job.steps.len() {
             job.arrive();
         } else {
-            self.finish(job);
+            self.finish(job, Status::Done);
         }
+        job.feedback.clear();
     }
 
-    fn finish(&mut self, job: &mut Job) {
-        job.status = Status::Done;
+    /// The step of the job has failed, or the user has said no there, and it says where that goes back to.
+    fn send_back(&mut self, job: &mut Job, mut why: String, short: &str, by_user: bool) {
+        let step = job.steps[job.at].clone();
+        let (id, title) = (text(&step, "id"), text(&step, "title"));
+        let to = text(&step["back"], "to");
+        let to = job.steps.iter().position(|s| s["id"] == to);
+        let to = to.expect("a valid pipeline goes back to a step of its own");
+        let times = job.tries.get(id).unwrap_or(&0) + 1;
+        if by_user {
+            job.tries.clear();
+        }
+        job.tries.insert(id.into(), times);
+        if !job.reply.is_empty() {
+            why += &format!("\n\nThe user added: {}", job.reply);
+        }
+        let short: String = short.chars().take(200).collect();
+        job.returns
+            .push(json!({"from": id, "why": short, "at": now()}));
+        job.last_return = Some(
+            json!({"from": job.at, "to": to, "times": times, "why": short, "text": clip(&why, 8000)}),
+        );
+        if !by_user && times > step["back"]["max"].as_u64().unwrap_or(0) {
+            let ask = format!("{title} failed {times} times. Try once more?");
+            return self.stuck(job, &ask, &why);
+        }
+        for s in &job.steps[to..] {
+            job.passed.remove(text(s, "id"));
+        }
+        for s in &job.steps[to + 1..] {
+            job.results.remove(text(s, "gives"));
+            job.briefs.remove(text(s, "gives"));
+        }
+        if !by_user {
+            let text = format!("{title} sent it back to {}", text(&job.steps[to], "title"));
+            self.tell(job, &text, "back");
+        }
+        self.move_to(job, to);
+        job.feedback = why;
+    }
+
+    /// The job is over, done or cancelled.
+    fn finish(&mut self, job: &mut Job, status: Status) {
+        job.status = status;
         job.since = now();
+        let (what, level) = match (status, &job.refused) {
+            (Status::Cancelled, _) => ("was cancelled", "you"),
+            (_, Some(_)) => ("is finished: you said no", "you"),
+            _ => ("is finished", "good"),
+        };
+        self.tell(job, &format!("{} {what}", job.pipeline), level);
         if job.parent.is_some() {
-            // The copy and the TMPDIR belong to the job that the user started.
-            self.tell(job, &format!("{} is finished", job.pipeline), "good");
+            // The copy, the TMPDIR and the tabs belong to the job that the user started.
             return;
         }
-        self.tell(job, "Finished", "good");
+        let called = self.jobs.values();
+        let called = called.filter(|j| j.root == job.id && j.id != job.id);
+        let tabs = called.chain([&*job]).flat_map(|j| j.tabs.values());
+        let tabs: Vec<&str> = tabs.map(|t| t.address.as_str()).collect();
+        if !herdr::close(&tabs) {
+            let text = "Herdr does not answer, so tabs of its agents may still be open";
+            self.tell(job, text, "you");
+        }
         for text in copy::remove(&job.id, Path::new(&job.repo)) {
             self.tell(job, &text, "you");
         }
@@ -312,13 +763,41 @@ impl Service {
         }
     }
 
-    /// Asks the user what to do. The card has no answers yet, as there is no `answer`.
+    /// Asks the user what to do.
     fn stuck(&mut self, job: &mut Job, ask: &str, why: &str) {
+        let mut again = with_note("again", "Try again");
+        again["primary"] = json!(true);
+        let said = ("What went wrong", &*clip(why, 1500));
+        self.card(job, "stuck", ask, why, vec![again], said);
+    }
+
+    /// Makes the job wait for the user. Each card also offers to cancel. `said` is the main part of what they read, with its heading.
+    fn card(
+        &mut self,
+        job: &mut Job,
+        kind: &str,
+        ask: &str,
+        why: &str,
+        mut options: Vec<Value>,
+        said: (&str, &str),
+    ) {
+        let whole = if job.parent.is_some() {
+            &job.pipeline
+        } else {
+            "the job"
+        };
+        options.push(option("cancel", &format!("Cancel {whole}")));
+        let about = Some(self.about(job)).filter(|a| !a.is_empty());
+        let about = about.unwrap_or(&job.title);
+        let brief = format!(
+            "### What this is about\n\n{about}\n\n### {}\n\n{}",
+            said.0, said.1
+        );
         job.status = Status::Waiting;
+        job.since = now();
         job.cards += 1;
         job.card = Some(json!({
-            "id": job.cards, "kind": "stuck", "ask": ask, "why": why,
-            "brief": format!("### What went wrong\n\n{}", clip(why, 1500)), "options": [],
+            "id": job.cards, "kind": kind, "ask": ask, "why": why, "brief": brief, "options": options,
         }));
         self.tell(job, ask, "you");
     }
@@ -333,13 +812,20 @@ impl Service {
         }
         state::retain_shown(&mut self.jobs);
         self.saved.retain(|id, _| self.jobs.contains_key(id));
-        let view = state::view(&self.jobs, &self.running, &self.feed, &self.settings);
+        let view = state::view(
+            &self.jobs,
+            &self.running,
+            &self.feed,
+            &self.settings,
+            self.until,
+        );
         let is_same = view == self.shown.0;
         if is_same && (0.0..20.0).contains(&(now() - self.shown.1)) {
             return Ok(());
         }
         if !is_same {
             json::write(&folders::home().join("events.json"), &json!(self.feed))?;
+            json::write(&control(), &json!({"until": self.until}))?;
         }
         let mut state = view.clone();
         state["time"] = json!(now());
