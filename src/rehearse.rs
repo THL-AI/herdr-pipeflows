@@ -5,6 +5,7 @@ use crate::json::{self, has, list, name_fits, pairs, text, texts};
 use crate::{copy, folders, pipeline};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -123,7 +124,7 @@ impl Case {
             command.env_remove(secret);
         }
         command
-            .env("PATH", command::path(&[&bin]))
+            .env("PATH", shielded_path(&bin)?)
             .env("TMPDIR", self.folder.join("tmp"))
             .env("GH_CONFIG_DIR", self.folder.join("gh"))
             .env("GIT_ALLOW_PROTOCOL", "file")
@@ -153,6 +154,17 @@ impl Case {
         let all = String::from_utf8_lossy(&all);
         all.lines().map(String::from).collect()
     }
+}
+
+/// The PATH with the stand-ins first. Without them the real programs would run, so then nothing may.
+fn shielded_path(bin: &Path) -> Result<OsString, String> {
+    command::path(&[bin]).map_err(|_| {
+        format!(
+            "Nothing was run: the stand-ins cannot be on the PATH, as a folder has a colon in its name. \
+             Look at the project, the data folder and your home folder: {}",
+            bin.display()
+        )
+    })
 }
 
 /// Runs a command that ends with us, however we end.
@@ -225,6 +237,7 @@ pub fn new(file: &Path, case: &str) -> Result<String, String> {
         );
     }
     let all = cases(&project, &file);
+    shielded_path(&all.join(case).join("bin"))?;
     fs::create_dir_all(all.join("answers")).map_err(wrong(&all))?;
     let folder = all.canonicalize().map_err(wrong(&all))?.join(case);
     if folder.exists() {

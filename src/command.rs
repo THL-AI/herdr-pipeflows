@@ -7,6 +7,8 @@ use crate::json::{pairs, text, texts};
 use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::env::JoinPathsError;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -33,20 +35,22 @@ pub fn program(name: &str) -> Command {
             command.env_remove(&key);
         }
     }
-    command.env("PATH", path(&[]));
+    if let Ok(path) = path(&[]) {
+        command.env("PATH", path); // else it keeps the one that we have
+    }
     command
 }
 
 /// The PATH of the user, where `pipeflows` is too, with more folders before it.
-pub fn path(before: &[&Path]) -> std::ffi::OsString {
+/// It fails when a folder has a colon in its name, as that one cannot be in a PATH at all.
+pub fn path(before: &[&Path]) -> Result<OsString, JoinPathsError> {
     let home = std::env::home_dir().unwrap_or_default();
     let mut folders: Vec<PathBuf> = before.iter().map(|f| f.into()).collect();
     folders.extend([".cargo/bin", ".bun/bin", ".local/bin"].map(|f| home.join(f)));
     folders.push(folders::home());
     let path = std::env::var_os("PATH").unwrap_or("/usr/bin:/bin".into());
     folders.extend(std::env::split_paths(&path));
-    // A folder with a colon in its name cannot be in a PATH at all.
-    std::env::join_paths(folders).unwrap_or(path)
+    std::env::join_paths(folders)
 }
 
 /// The command in `run`, with what it needs: `ticket-id` is `$IN_TICKET_ID`. One that is not there is empty.

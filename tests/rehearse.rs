@@ -229,6 +229,41 @@ fn nothing_leaves_the_computer() {
 }
 
 #[test]
+fn without_stand_ins_nothing_runs() {
+    let shop = Shop::new("colon");
+    shop.sh(
+        "mkdir real; echo 'echo x >> \"${0%/*}/ran\"' > real/deploy; chmod +x real/deploy",
+        ".",
+    );
+    shop.write(&[run("deploy now")], json!({}));
+    let path = format!("{}:{}", shop.0.join("real").display(), env!("PATH"));
+    let refused = |home: &str, args: &[&str]| {
+        let mut c = shop.command(env!("CARGO_BIN_EXE_pipeflows"));
+        c.env("PATH", &path)
+            .env("PIPEFLOWS_HOME", shop.0.join(home));
+        let done = c.arg("rehearse").args(args).output().unwrap();
+        assert!(!shop.0.join("real/ran").exists(), "the real program ran");
+        assert_eq!(done.status.code(), Some(1));
+        has(&String::from_utf8_lossy(&done.stderr), &["has a colon"]);
+    };
+    let d = shop.case("normal");
+    fs::write(d.with_file_name("answers").join("deploy"), "echo played").unwrap();
+    has(&shop.step(&d, "s1", &["ticket=1"]), &["played"]);
+    // The data folder gets a colon after the case was made, then before, and at last the project has one.
+    shop.sh("mv home ho:me", ".");
+    let d = shop
+        .0
+        .join("ho:me")
+        .join(d.strip_prefix(shop.0.join("home")).unwrap());
+    refused("ho:me", &["step", d.to_str().unwrap(), "s1"]);
+    refused("ho:me", &["new", shop.file().to_str().unwrap(), "other"]);
+    shop.sh("mv shop a:b", ".");
+    let file = shop.0.join("a:b/.pipeflows/p.json");
+    refused("home", &["new", file.to_str().unwrap(), "normal"]);
+    assert!(!shop.0.join("home").exists(), "nothing was made");
+}
+
+#[test]
 fn routes_hooks_and_events() {
     let shop = Shop::new("routes");
     shop.write(
