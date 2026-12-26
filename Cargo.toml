@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
+
+[dependencies]
+regex-lite = "0.1.9"
+serde = { version = "1.0.230", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }

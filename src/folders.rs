@@ -1,0 +1,163 @@
+//! The data folder, the projects that it knows, and the folder of the user.
+
+use crate::{draw, json, pipeline, timers};
+use serde_json::{Value, json};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const PIPELINES: &str = ".pipeflows"; // in a repo
+
+/// The data folder, see INTERFACE.md.
+fn home() -> PathBuf {
+    match std::env::var_os("PIPEFLOWS_HOME") {
+        Some(folder) => folder.into(),
+        None => std::env::home_dir()
+            .unwrap_or_default()
+            .join(".local/share/pipeflows"),
+    }
+}
+
+/// The whole path of a file. Its folder is taken without links, so that one project does not count as two.
+pub fn whole(file: &Path) -> Result<PathBuf, String> {
+    let wrong = |e| format!("{}: {e}", file.display());
+    let path = std::path::absolute(file).map_err(wrong)?;
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{} is no file", file.display()));
+    };
+    Ok(folder.canonicalize().map_err(wrong)?.join(name))
+}
+
+/// The name of the project whose pipelines are in this folder, and its repo when it is known. None: it is no folder for pipelines.
+fn project(folder: &Path) -> Option<(String, Option<String>)> {
+    let name = |p: &Path| p.file_name().unwrap_or_default().display().to_string();
+    let above = folder.parent()?;
+    if name(folder) == PIPELINES {
+        return Some((name(above), Some(above.display().to_string())));
+    }
+    if above != home().join("private").canonicalize().ok()? {
+        return None;
+    }
+    let repo = json::read(&folder.join(".repo")).ok();
+    let repo = repo.and_then(|r| r.as_str().map(String::from));
+    Some((name(folder), repo))
+}
+
+/// The folders with pipelines that were checked at some time.
+fn known() -> Result<Vec<String>, String> {
+    let file = home().join("projects.json");
+    let wrong = |e: String| format!("{}: {e}", file.display());
+    match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| wrong(e.to_string())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(wrong(e.to_string())),
+    }
+}
+
+/// Adds a folder to the known ones. False: it is no folder for pipelines.
+pub fn remember(folder: &Path) -> Result<bool, String> {
+    if project(folder).is_none() {
+        return Ok(false);
+    }
+    let mut all = known()?;
+    let folder = folder.display().to_string();
+    if !all.contains(&folder) {
+        all.push(folder);
+        let file = home().join("projects.json");
+        let new = home().join(format!("projects.{}.new", std::process::id()));
+        std::fs::create_dir_all(home())
+            .and_then(|()| std::fs::write(&new, format!("{:#}\n", json!(all))))
+            .and_then(|()| std::fs::rename(&new, &file))
+            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    }
+    Ok(true)
+}
+
+/// The pipeline files in a folder, by name.
+pub fn files(folder: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut out: Vec<PathBuf> = entries
+        .map(|e| e.path())
+        .filter(|f| f.extension().is_some_and(|e| e == "json"))
+        .filter(|f| f.file_name().is_some_and(|n| n != timers::FILE))
+        .collect();
+    out.sort();
+    out
+}
+
+/// `pipeflows list`. A file with a mistake is an entry that says so.
+pub fn list() -> Result<String, String> {
+    let mut out = vec![];
+    for folder in known()? {
+        let folder = Path::new(&folder);
+        let Some((project, repo)) = project(folder) else {
+            continue;
+        };
+        for file in files(folder) {
+            let mut entry = json!({"project": project, "repo": repo, "file": file.display().to_string(), "name": pipeline::name(&file)});
+            match pipeline::read(&file) {
+                Err(bad) => entry["error"] = json!(bad[0]),
+                Ok(p) => {
+                    for (key, value) in p.as_object().into_iter().flatten() {
+                        entry[key] = value.clone();
+                    }
+                    entry["inputs"] = pipeline::inputs(&p).into_iter().collect();
+                    entry["graph"] = draw::graph(json::list(&p, "steps"));
+                }
+            }
+            out.push(entry);
+        }
+    }
+    Ok(Value::from(out).to_string())
+}
+
+/// `pipeflows unseen`. A job starts from the default branch as it is on the remote; this is what the folder of the user has beyond it.
+pub fn unseen(file: &Path) -> Result<String, String> {
+    let file = whole(file)?;
+    let project = file.parent().and_then(project);
+    let Some(repo) = project.and_then(|(_, repo)| repo) else {
+        return Err(format!("{} belongs to no known repo", file.display()));
+    };
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        // Only looks: git must not lock anything in the folder of the user for it.
+        command
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        let done = command
+            .output()
+            .map_err(|e| format!("git in {repo}: {e}"))?;
+        if done.status.success() {
+            Ok(String::from_utf8_lossy(&done.stdout).trim_end().to_string())
+        } else {
+            let why = String::from_utf8_lossy(&done.stderr);
+            Err(format!("git in {repo}: {}", why.trim()))
+        }
+    };
+    // The pipelines are read from the folder of the user, so they are no news for a job.
+    let files = git(&[
+        "status",
+        "--porcelain",
+        "--",
+        ":/",
+        &format!(":(exclude,top){PIPELINES}"),
+    ])?;
+    let base = git(&["remote", "get-url", "origin"])
+        .and_then(|_| git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]))
+        .ok();
+    let commits: u64 = match &base {
+        // Without a commit of its own, a new repo has no HEAD to count from.
+        Some(base) => git(&["rev-list", "--count", &format!("{base}..HEAD")])
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0),
+        None => 0,
+    };
+    let branch = git(&["branch", "--show-current"])?;
+    let branch = if branch.is_empty() { "HEAD" } else { &branch };
+    Ok(
+        json!({"base": base, "branch": branch, "commits": commits, "files": files.lines().count()})
+            .to_string(),
+    )
+}
