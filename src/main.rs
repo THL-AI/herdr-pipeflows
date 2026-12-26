@@ -1,5 +1,6 @@
 mod check;
 mod command;
+mod copy;
 mod draw;
 mod folders;
 mod job;

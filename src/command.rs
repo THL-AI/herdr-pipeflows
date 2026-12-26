@@ -1,9 +1,10 @@
-//! Runs the command of a step, in a thread of its own.
+//! Runs the command of a step, and what has to come before it, in a thread of its own.
 
-use crate::folders;
 use crate::job::{Job, Outcome, clip};
 use crate::json::{text, texts};
+use crate::{copy, folders};
 use regex_lite::Regex;
+use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -24,15 +25,32 @@ pub struct Answer {
 
 /// All that a run needs, so that it does not look at the job while the service works with it.
 pub struct Task {
-    command: Command,
-    title: String,
-    /// The folder where the command works. Until each job has its own copy of the project it is an empty one.
-    work: PathBuf,
-    /// The TMPDIR of the job.
-    tmp: PathBuf,
+    /// The job of the step, and the one that the user started: the copy of the project and the TMPDIR are of that one.
+    id: String,
+    pub root: String,
+    step: Value,
+    /// What the step needs, as variables.
+    needs: Vec<(String, String)>,
+    /// The folder of the user.
+    pub repo: PathBuf,
+    /// The copy of the project, where the commands work.
+    pub work: PathBuf,
+    pub setups: Vec<Value>,
     log: PathBuf,
     minutes: f64,
     stop: Arc<AtomicBool>,
+}
+
+/// Why a run ended before the command of its step did.
+pub enum Broken {
+    Stopped,
+    Error(String),
+}
+
+impl From<io::Error> for Broken {
+    fn from(e: io::Error) -> Broken {
+        Broken::Error(format!("The step could not run: {e}"))
+    }
 }
 
 /// The file with what the next run of a job prints. The names are in the order of the runs.
@@ -48,14 +66,63 @@ pub fn log(job: &Job) -> PathBuf {
 impl Task {
     pub fn new(job: &Job, minutes: f64, stop: Arc<AtomicBool>) -> Task {
         let step = &job.steps[job.at];
-        let work = folders::work(&job.id);
-        let tmp = folders::tmp(&job.id);
-        let mut command = Command::new("bash");
+        let variable = |name: &str| {
+            let value = job.results.get(name).cloned().unwrap_or_default();
+            (
+                format!("IN_{}", name.to_uppercase().replace('-', "_")),
+                value,
+            )
+        };
+        Task {
+            id: job.id.clone(),
+            root: job.root.clone(),
+            step: step.clone(),
+            needs: texts(step, "needs").into_iter().map(variable).collect(),
+            repo: job.repo.clone().into(),
+            work: folders::work(&job.root),
+            setups: job.setups.clone(),
+            log: log(job),
+            minutes,
+            stop,
+        }
+    }
+
+    pub fn run(self) -> Answer {
+        match self.work() {
+            Ok(answer) => answer,
+            Err(Broken::Stopped) => Answer {
+                outcome: Outcome::Stopped,
+                text: String::new(),
+                summary: "Stopped".into(),
+            },
+            Err(Broken::Error(why)) => Answer {
+                outcome: Outcome::Error,
+                summary: clip(why.lines().next().unwrap_or(""), 150),
+                text: why,
+            },
+        }
+    }
+
+    fn work(&self) -> Result<Answer, Broken> {
+        fs::create_dir_all(self.log.parent().unwrap_or(&self.log))?;
+        fs::create_dir_all(folders::tmp(&self.root))?;
+        File::create(&self.log)?;
+        copy::prepare(self)?;
+        let mut command = self.command("bash", &self.work);
         command
-            .args(["-c", "--", text(step, "run")])
-            .current_dir(&work)
-            .env("TMPDIR", &tmp)
-            .env("PIPEFLOWS_JOB", &job.id)
+            .args(["-c", "--", text(&self.step, "run")])
+            .envs(self.needs.iter().cloned());
+        let (code, output) = self.execute(command)?;
+        Ok(judge(text(&self.step, "title"), code, &output))
+    }
+
+    /// A program with what all commands of a job find around them.
+    pub fn command(&self, program: &str, folder: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(folder)
+            .env("TMPDIR", folders::tmp(&self.root))
+            .env("PIPEFLOWS_JOB", &self.id)
             .env("PATH", path())
             .stdin(Stdio::null())
             .process_group(0);
@@ -67,54 +134,45 @@ impl Task {
                 command.env_remove(&*name);
             }
         }
-        for name in texts(step, "needs") {
-            let variable = format!("IN_{}", name.to_uppercase().replace('-', "_"));
-            command.env(variable, job.results.get(name).map_or("", String::as_str));
-        }
-        Task {
-            command,
-            title: text(step, "title").into(),
-            work,
-            tmp,
-            log: log(job),
-            minutes,
-            stop,
-        }
+        command
     }
 
-    pub fn run(mut self) -> Answer {
-        let error = |why: String| Answer {
-            outcome: Outcome::Error,
-            summary: clip(&why, 150),
-            text: why,
-        };
-        match self.wait() {
-            Ok(End::Exit(status)) => match read_ends(&self.log) {
-                Ok(output) => judge(&self.title, status, &output),
-                Err(e) => error(format!("cannot read {}: {e}", self.log.display())),
-            },
-            Ok(End::Late) => error(format!("It was stopped after {} minutes", self.minutes)),
-            Ok(End::Stopped) => Answer {
-                outcome: Outcome::Stopped,
-                text: String::new(),
-                summary: "Stopped".into(),
-            },
-            Err(e) => error(format!("The command could not run: {e}")),
+    /// Runs a command that has to work out before the step can begin.
+    pub fn must(&self, what: &str, command: Command) -> Result<(), Broken> {
+        let (code, output) = self.execute(command)?;
+        if code == 0 {
+            return Ok(());
+        }
+        let printed = clip(output.trim_end(), 3000);
+        let why = format!("{what} ended with exit code {code}\n{printed}");
+        Err(Broken::Error(why.trim_end().into()))
+    }
+
+    /// The exit code of a command, and what it printed. That also goes to the end of the log.
+    fn execute(&self, command: Command) -> Result<(i32, String), Broken> {
+        let log = File::options().append(true).open(&self.log)?;
+        let before = log.metadata()?.len();
+        match self.wait(command, log)? {
+            End::Exit(status) => {
+                // As bash says it when a signal has ended a program.
+                let code = status.code().or(status.signal().map(|s| 128 + s));
+                Ok((code.unwrap_or(1), read_ends(&self.log, before)?))
+            }
+            End::Late => Err(Broken::Error(format!(
+                "It was stopped after {} minutes",
+                self.minutes
+            ))),
+            End::Stopped => Err(Broken::Stopped),
         }
     }
 
     /// The output comes through a pipe: a command that writes to /dev/stderr would empty a file.
-    fn wait(&mut self) -> io::Result<End> {
-        let logs = self.log.parent().unwrap_or(&self.log);
-        for folder in [logs, &self.work, &self.tmp] {
-            fs::create_dir_all(folder)?;
-        }
-        let mut log = File::create(&self.log)?;
+    fn wait(&self, mut command: Command, mut log: File) -> io::Result<End> {
         let (mut output, input) = io::pipe()?;
-        self.command.stdout(input.try_clone()?).stderr(input);
-        let child = self.command.spawn();
+        command.stdout(input.try_clone()?).stderr(input);
+        let child = command.spawn();
         // Our own ends of the pipe have to go, or it never comes to its end.
-        self.command.stdout(Stdio::null()).stderr(Stdio::null());
+        drop(command);
         let mut child = child?;
         let (sender, copied) = mpsc::channel();
         std::thread::spawn(move || sender.send(io::copy(&mut output, &mut log)));
@@ -175,10 +233,7 @@ fn path() -> std::ffi::OsString {
 }
 
 /// What a command that ran means for its step.
-fn judge(title: &str, status: ExitStatus, output: &str) -> Answer {
-    // As bash says it when a signal has ended a program.
-    let code = status.code().or(status.signal().map(|s| 128 + s));
-    let code = code.unwrap_or(1);
+fn judge(title: &str, code: i32, output: &str) -> Answer {
     let printed = clip(output.trim_end(), 6000);
     let text = format!("exit code {code}\n{printed}")
         .trim_end()
@@ -207,13 +262,14 @@ pub fn last_line(output: &str) -> Option<String> {
         .find(|l: &String| !l.is_empty())
 }
 
-/// What a command printed. Of very much only the beginning and the end, which is more than anybody is shown.
-pub fn read_ends(log: &Path) -> io::Result<String> {
+/// What was printed after the first `skip` bytes. Of very much only the beginning and the end, which is more than anybody is shown.
+pub fn read_ends(log: &Path, skip: u64) -> io::Result<String> {
     const END: u64 = 50_000;
     let mut file = File::open(log)?;
+    file.seek(SeekFrom::Start(skip))?;
     let size = file.metadata()?.len();
     let mut out = vec![];
-    if size > 2 * END {
+    if size - skip > 2 * END {
         file.by_ref().take(END).read_to_end(&mut out)?;
         file.seek(SeekFrom::Start(size - END))?;
     }

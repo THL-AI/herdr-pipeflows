@@ -1,12 +1,12 @@
 //! A job: what `start` makes, the service moves on, and `jobs/<id>.json` keeps.
 
-use crate::json::{self, has, list, text};
+use crate::json::{self, has, list, pairs, text, texts};
 use crate::{folders, pipeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -14,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum Status {
     Queued,
     Working,
+    /// It has called another pipeline and waits for that. It takes no place.
+    Calling,
     Waiting,
     Done,
 }
@@ -23,10 +25,22 @@ pub enum Status {
 pub struct Job {
     pub id: String,
     pub project: String,
+    /// The folder of the user.
+    pub repo: String,
     pub file: String,
     pub pipeline: String,
     pub title: String,
     pub steps: Vec<Value>,
+    /// What the copy of the project needs: the `setup` of all that called it, then its own.
+    pub setups: Vec<Value>,
+    /// Which results a caller gets. None: that of the last step that was passed.
+    pub gives: Vec<String>,
+    /// The job that called it.
+    pub parent: Option<String>,
+    /// The job that the user started: itself, or the first of those that called.
+    pub root: String,
+    /// Id of a step -> id of the job that it called.
+    pub children: BTreeMap<String, String>,
     pub status: Status,
     /// Index of the step where it is; the number of steps when it is done.
     pub at: usize,
@@ -95,10 +109,6 @@ pub struct Start<'a> {
 pub fn start(o: &Start) -> Result<String, String> {
     let file = folders::whole(Path::new(o.file))?;
     let p = pipeline::read(&file).map_err(|bad| bad[0].clone())?;
-    let project = file.parent().and_then(folders::project);
-    let Some((project, _)) = project else {
-        return Err(format!("{} is in no folder for pipelines", file.display()));
-    };
     let steps = list(&p, "steps");
     let from = match o.from {
         None => 0,
@@ -108,10 +118,6 @@ pub fn start(o: &Start) -> Result<String, String> {
             .ok_or(format!("there is no step {id}"))?,
     };
     let results = given(&p, from, o)?;
-    if let Some(what) = not_yet(&p) {
-        return Err(format!("this version cannot run {what} yet"));
-    }
-
     let first = pipeline::inputs(&p)[0].0;
     let about = text(&p, "about");
     let title = [o.text, results.get(first).map_or("", String::as_str), about]
@@ -120,28 +126,125 @@ pub fn start(o: &Start) -> Result<String, String> {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or_default();
-    let created = now();
-    let job = Job {
-        id: new_id(text(&p, "name")),
+    let title = title.chars().take(90).collect();
+    let id = new_id(text(&p, "name"));
+    let mut job = new(id, &file, &p, title, results)?;
+    (job.at, job.from) = (from, from);
+    job.arrive();
+    send(&json!({"cmd": "start", "job": job}))?;
+    Ok(job.id)
+}
+
+/// The job that a step calls. It works in the copy of its caller.
+pub fn call(caller: &Job, id: String) -> Result<Job, String> {
+    let step = &caller.steps[caller.at];
+    let file = called(Path::new(&caller.file), step);
+    let p = pipeline::read(&file).map_err(|bad| format!("{}: {}", file.display(), bad[0]))?;
+    let value = |name: &Value| {
+        let name = name.as_str().unwrap_or("");
+        caller.results.get(name).cloned().unwrap_or_default()
+    };
+    let with = pairs(step, "with").into_iter();
+    let results = with.map(|(name, from)| (name.into(), value(from)));
+    let mut job = new(id, &file, &p, caller.title.clone(), results.collect())?;
+    job.parent = Some(caller.id.clone());
+    job.root = caller.root.clone();
+    let own = std::mem::replace(&mut job.setups, caller.setups.clone());
+    for setup in own {
+        if !job.setups.contains(&setup) {
+            job.setups.push(setup);
+        }
+    }
+    Ok(job)
+}
+
+/// The file of the pipeline that a step of this one calls.
+fn called(file: &Path, step: &Value) -> PathBuf {
+    file.with_file_name(format!("{}.json", text(step, "pipeline")))
+}
+
+/// A job of a valid pipeline, at its first step.
+fn new(
+    id: String,
+    file: &Path,
+    p: &Value,
+    title: String,
+    results: BTreeMap<String, String>,
+) -> Result<Job, String> {
+    if let Some(what) = not_yet(p, file) {
+        return Err(format!("this version cannot run {what} yet"));
+    }
+    let folder = file.parent().unwrap_or(file);
+    let Some((project, repo)) = folders::project(folder) else {
+        return Err(format!("{} is in no folder for pipelines", file.display()));
+    };
+    let Some(repo) = repo else {
+        let file = folder.join(".repo");
+        return Err(format!("{} must hold the path of the repo", file.display()));
+    };
+    let mut job = Job {
+        root: id.clone(),
+        id,
         project,
+        repo,
         file: file.display().to_string(),
-        pipeline: text(&p, "name").into(),
-        title: title.chars().take(90).collect(),
-        steps: steps.to_vec(),
+        pipeline: text(p, "name").into(),
+        title,
+        steps: list(p, "steps").to_vec(),
+        setups: p.get("setup").into_iter().cloned().collect(),
+        gives: texts(p, "gives").into_iter().map(String::from).collect(),
+        parent: None,
+        children: BTreeMap::new(),
         status: Status::Queued,
-        at: from,
-        from,
+        at: 0,
+        from: 0,
         results,
         passed: BTreeMap::new(),
         runs: vec![],
         errors: 0,
         cards: 0,
         card: None,
-        created,
-        since: created,
+        created: now(),
+        since: 0.0,
     };
-    send(&json!({"cmd": "start", "job": job}))?;
-    Ok(job.id)
+    job.arrive();
+    Ok(job)
+}
+
+impl Job {
+    /// It has come to its step, which has to begin now.
+    pub fn arrive(&mut self) {
+        let is_call = self.steps[self.at]["kind"] == "pipeline";
+        self.status = if is_call {
+            Status::Calling
+        } else {
+            Status::Queued
+        };
+        self.since = now();
+    }
+
+    /// The job that its step calls now, when it is there already.
+    pub fn child<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
+        let step = self.steps.get(self.at)?;
+        jobs.get(self.children.get(text(step, "id"))?)
+    }
+
+    /// What a caller gets back.
+    pub fn answer(&self) -> String {
+        let mut gives: Vec<&str> = self.gives.iter().map(String::as_str).collect();
+        if gives.is_empty() {
+            let passed = |s: &&Value| self.passed.contains_key(text(s, "id"));
+            let last = self.steps.iter().rfind(passed);
+            gives.extend(last.map(|s| text(s, "gives")));
+        }
+        let mut out = format!("The pipeline `{}` is done.", self.pipeline);
+        for name in gives {
+            if let Some(result) = self.results.get(name) {
+                out += &format!("\n\n## {name}\n\n{result}");
+            }
+        }
+        clip(&out, 6000)
+    }
 }
 
 /// The inputs of a new job. One that enters in the middle has `text` for all that it lacks.
@@ -182,16 +285,27 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
 }
 
 /// What the file has that the engine does not do yet. It is refused, as leaving it out would give the job another meaning.
-fn not_yet(p: &Value) -> Option<String> {
+fn not_yet(p: &Value, file: &Path) -> Option<String> {
     for s in list(p, "steps") {
-        if s["kind"] != "check" {
+        if s["kind"] != "check" && s["kind"] != "pipeline" {
             return Some(format!("steps of the kind {}", text(s, "kind")));
         }
-        if let Some(way) = ["next", "else", "back"].iter().find(|w| has(s, w)) {
+        if let Some(way) = ["next", "back"].iter().find(|w| has(s, w)) {
             return Some(format!("steps with `{way}`"));
         }
+        if has(s, "else") && s["else"] != pipeline::END {
+            return Some("steps with an `else` that is not `end`".into());
+        }
+        if s["kind"] == "pipeline" {
+            let file = called(file, s);
+            // Whether it can be read at all, the check of the caller has said.
+            let what = json::read(&file).ok().and_then(|p| not_yet(&p, &file));
+            if what.is_some() {
+                return what;
+            }
+        }
     }
-    let field = ["setup", "on"].into_iter().find(|f| has(p, f));
+    let field = has(p, "on").then_some("on");
     let field = field.or((p["single"] == true).then_some("single"));
     field.map(|f| format!("a pipeline with `{f}`"))
 }
