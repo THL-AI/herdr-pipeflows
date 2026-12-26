@@ -835,11 +835,9 @@ fn a_cancel_ends_the_agent_and_only_the_user_can_do_it() {
     assert_eq!(run(&d, &["hand-in", &id, "2", "done", "late"]).0, 1);
 }
 
-/// The caller goes on in the same copy, so the agent must not work there any more. `can_interrupt`: whether Herdr does that.
-fn cancel_below(test: &str, can_interrupt: bool) {
-    let d = folder(test);
-    let _agents = Agents(&d);
-    make_repo(&d);
+/// The pipeline `outer` calls `inner`, whose only step is an agent.
+fn write_caller(d: &Path) {
+    make_repo(d);
     let inner = json!({"id": "a", "title": "A", "kind": "agent", "needs": ["input"], "gives": "x", "do": "work"});
     let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "y"});
     for (name, step) in [("inner", inner), ("outer", call)] {
@@ -847,6 +845,13 @@ fn cancel_below(test: &str, can_interrupt: bool) {
         let file = d.join(format!("shop/.pipeflows/{name}.json"));
         fs::write(file, p.to_string()).unwrap();
     }
+}
+
+/// The caller goes on in the same copy, so the agent must not work there any more. `can_interrupt`: whether Herdr does that.
+fn cancel_below(test: &str, can_interrupt: bool) {
+    let d = folder(test);
+    let _agents = Agents(&d);
+    write_caller(&d);
     // Left alone, the first one writes into the copy while the second one is there.
     let answers = json!([{"sleep": 5, "sh": "touch \"$FAKE/went-on\""}, {"sleep": 6}]);
     let mut service = serve_agents(&d, answers);
@@ -931,4 +936,118 @@ fn the_limit_outlives_the_service() {
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(job(&d, &id, "queued")["note"], "waits for the limit");
     assert_eq!(told(&d).len(), 1);
+}
+
+fn is_told(d: &Path, times: usize) {
+    until("the agent is told", || {
+        (told(d).len() == times).then_some(())
+    });
+}
+
+#[test]
+fn a_stopped_agent_goes_on_in_its_conversation_and_stopped_outlives_the_service() {
+    for is_down in [false, true] {
+        let d = folder(&format!("halt-{is_down}"));
+        let _agents = Agents(&d);
+        let sleeps = json!({"sleep": 30, "sh": "touch \"$FAKE/went-on\""});
+        let mut service = serve_agents(&d, json!([sleeps, {}]));
+        let id = start_agent(&d, &["it"]);
+        is_told(&d, 1);
+        until("its tab is known", || {
+            job(&d, &id, "working")["terms"][0].as_str().map(|_| ())
+        });
+        if is_down {
+            service.end("-KILL");
+        }
+        assert_eq!(run(&d, &["stop"]).0, 0);
+        if !is_down {
+            assert_eq!(job(&d, &id, "stopped")["note"], "stopped by you");
+            service.end("-TERM");
+        }
+        let _service = serve_fakes(&d);
+        let j = job(&d, &id, "stopped");
+        assert_eq!(j["results"][0]["outcome"], "stopped");
+        let new = start(&d, &["true"], &["x"]);
+        job(&d, &new, "stopped");
+        std::thread::sleep(Duration::from_millis(1500));
+        job(&d, &new, "stopped");
+        assert_eq!(told(&d).len(), 1);
+        assert!(is_alive(&agents(&d)[0]), "it stays in its tab");
+
+        assert_eq!(run(&d, &["continue"]).0, 0);
+        job(&d, &id, "done");
+        job(&d, &new, "done");
+        let calls = told(&d);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            (&calls[0]["session"], &calls[0]["term"]),
+            (&calls[1]["session"], &calls[1]["term"])
+        );
+        let prompt = calls[1]["prompt"].as_str().unwrap();
+        assert!(prompt.starts_with("You were interrupted."), "{prompt}");
+        assert!(!d.join("went-on").exists());
+    }
+}
+
+#[test]
+fn a_cancel_takes_all_that_the_job_calls_with_it() {
+    let d = folder("cancel-all");
+    let _agents = Agents(&d);
+    write_caller(&d);
+    let _service = serve_agents(&d, json!([{"sleep": 30}]));
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    is_told(&d, 1);
+    let child = job(&d, id, "working")["child"].clone();
+    assert_eq!(run(&d, &["cancel", id]).0, 0);
+    let j = job(&d, id, "cancelled");
+    assert_eq!(j["states"], json!(["cancelled"]));
+    job(&d, child.as_str().unwrap(), "cancelled");
+    assert!(!is_alive(&agents(&d)[0]));
+    assert!(!d.join("home/work").join(id).exists() && !d.join("home/tmp").join(id).exists());
+    let (code, _, err) = run(&d, &["cancel", id]);
+    assert_eq!((code, err.contains("is over already")), (1, true), "{err}");
+}
+
+#[test]
+fn a_command_that_is_cancelled_is_over_first_and_its_log_is_closed() {
+    let d = folder("log");
+    let _agents = Agents(&d);
+    let _service = serve_agents(&d, json!([]));
+    let slow = "trap 'sleep 1; echo x > \"$PWD/../late\"; exit' TERM; echo begins; sleep 60 & wait";
+    let id = start(&d, &[slow], &["x"]);
+    until("it prints", || {
+        let log = d.join(format!("home/logs/{id}/001-s0.log"));
+        fs::read_to_string(log).ok().filter(|t| t == "begins\n")
+    });
+    let mut log = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
+    log.args(["log", &id]).env("PIPEFLOWS_HOME", d.join("home"));
+    log.env("FAKE", &d).env("PIPEFLOWS_HC", d.join("hc"));
+    let out = log.env("PIPEFLOWS_APP", "true").output().unwrap();
+    assert_eq!(out.stdout, b"t1\n");
+    until("the tab shows it", || {
+        let screen = fs::read_to_string(d.join("terms/t1/screen")).unwrap();
+        (screen == "begins\n").then_some(())
+    });
+    assert_eq!(run(&d, &["cancel", &id]).0, 0);
+    job(&d, &id, "cancelled");
+    assert!(d.join("home/work/late").exists(), "it could clean up");
+    assert!(!is_alive(&agents(&d)[0]));
+}
+
+#[test]
+fn what_is_said_while_the_service_is_down_is_kept() {
+    let d = folder("down");
+    fs::write(d.join("home/settings.json"), r#"{"stepMinutes": 7}"#).unwrap();
+    let id = start(&d, &["touch ../ran"], &["x"]);
+    assert_eq!(run(&d, &["cancel", &id]).0, 0);
+    assert_eq!(run(&d, &["parallel", "3"]).0, 0);
+    let mut service = serve(&d);
+    job(&d, &id, "cancelled");
+    assert!(!d.join("home/work/ran").exists());
+    service.end("-TERM");
+    let text = fs::read_to_string(d.join("home/settings.json")).unwrap();
+    let settings: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(settings, json!({"stepMinutes": 7, "maxParallel": 3}));
 }
