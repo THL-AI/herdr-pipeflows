@@ -25,9 +25,13 @@ pub fn jobs() -> BTreeMap<String, Job> {
     out
 }
 
-/// Whether a job is in the state: it is not over, or it ended in the last day.
-pub fn is_shown(job: &Job) -> bool {
-    job.status != Status::Done || now() - job.since < DAY
+/// Keeps the jobs that are in the state: all that are not over, and those that ended in the last day.
+/// Called ones stay as long as the job that the user started, which may still need them.
+pub fn retain_shown(jobs: &mut BTreeMap<String, Job>) {
+    let is_old = |j: &Job| j.status == Status::Done && now() - j.since >= DAY;
+    let roots = jobs.values().filter(|j| j.id == j.root);
+    let old: Vec<String> = roots.filter(|j| is_old(j)).map(|j| j.id.clone()).collect();
+    jobs.retain(|_, job| !old.contains(&job.root));
 }
 
 /// `state.json` without its time.
@@ -41,7 +45,7 @@ pub fn view(
     newest.sort_by(|a, b| b.created.total_cmp(&a.created));
     let mut waiting: Vec<&Job> = jobs.values().filter(|j| j.card.is_some()).collect();
     waiting.sort_by(|a, b| a.since.total_cmp(&b.since));
-    let rows: Vec<Value> = newest.iter().map(|j| row(j, running.get(&j.id))).collect();
+    let rows: Vec<Value> = newest.iter().map(|j| row(j, jobs, running)).collect();
     let cards: Vec<Value> = waiting.into_iter().filter_map(card).collect();
     json!({
         "interface": 1, "stopped": false, "until": 0, "maxParallel": settings.max_parallel,
@@ -51,50 +55,72 @@ pub fn view(
 
 fn card(job: &Job) -> Option<Value> {
     let mut card = job.card.clone()?;
+    let work = folders::work(&job.root);
+    let work = work.exists().then(|| work.display().to_string());
+    let work = work.unwrap_or_default();
     for (key, value) in [
         ("job", json!(job.id)),
-        ("root", json!(job.id)),
+        ("root", json!(job.root)),
         ("project", json!(job.project)),
         ("title", json!(job.title)),
         ("step", job.steps[job.at]["title"].clone()),
         ("since", json!(job.since)),
         ("terminal", Value::Null),
-        ("work", json!("")),
+        ("work", json!(work)),
     ] {
         card[key] = value;
     }
     Some(card)
 }
 
-/// A job as others see it. `run` is its step that runs now.
-fn row(job: &Job, run: Option<&Running>) -> Value {
-    let at = job.steps.get(job.at); // none when it is done
+/// A job as others see it.
+fn row(job: &Job, jobs: &BTreeMap<String, Job>, running: &HashMap<String, Running>) -> Value {
+    let child = job.child(jobs).filter(|c| c.status != Status::Done);
+    // A job that has called another one shows what is going on there.
+    let mut deepest = job;
+    while let Some(child) = deepest.child(jobs).filter(|c| c.status != Status::Done) {
+        deepest = child;
+    }
+    let status = match deepest.status {
+        Status::Calling => Status::Working, // the called one is about to begin, or has just ended
+        status => status,
+    };
+    let run = running.get(&deepest.id);
+    let at = deepest.steps.get(deepest.at); // none when it is done
     let title = at.map_or("", |s| text(s, "title"));
-    let waited = match job.status {
-        Status::Waiting => now() - job.since,
+    let waited = match status {
+        Status::Waiting => now() - deepest.since,
         _ => 0.0,
     };
-    let note = match job.status {
+    let mut note: String = match status {
         Status::Queued => "waits for a free place".into(),
-        Status::Working => run
-            .and_then(|r| last_line(&read_ends(&r.log).ok()?))
+        Status::Working | Status::Calling => run
+            .and_then(|r| last_line(&read_ends(&r.log, 0).ok()?))
             .unwrap_or(format!("{title} has started")),
-        Status::Waiting => text(&json!(job.card), "ask").into(),
+        Status::Waiting => text(&json!(deepest.card), "ask").into(),
         Status::Done => "finished".into(),
     };
-    let state = |i: usize| match job.status {
+    if child.is_some() {
+        note = format!("{} · {note}", deepest.pipeline);
+    }
+    let way = |i: usize| job.passed.get(text(&job.steps[i], "id"));
+    let state = |i: usize| match status {
         _ if i < job.from => "skipped",
-        _ if i < job.at => "done",
-        _ if i > job.at => "",
+        _ if way(i).is_some_and(|w| w == "else") => "failed",
+        _ if way(i).is_some() => "done",
+        _ if i != job.at => "",
         Status::Queued => "next",
         Status::Waiting => "wait",
-        Status::Working | Status::Done => "run",
+        Status::Working | Status::Calling | Status::Done => "run",
     };
     let spent = |i: usize| {
         let runs = job.runs.iter().filter(|r| job.steps[i]["id"] == r.step);
         let mut spent: f64 = runs.map(|r| r.end - r.start).sum();
         if i == job.at {
-            spent += waited + run.map_or(0.0, |r| now() - r.start);
+            spent += match child {
+                Some(child) => now() - child.created,
+                None => waited + run.map_or(0.0, |r| now() - r.start),
+            };
         }
         rounded(spent, 5)
     };
@@ -111,18 +137,20 @@ fn row(job: &Job, run: Option<&Running>) -> Value {
         .map(|r| json!({"step": title_of(&r.step), "outcome": r.outcome, "text": r.summary}))
         .collect();
     let all = 0..job.steps.len();
+    // Only a failure leaves steps out, and nobody knows of one before it comes.
+    let goes = |i: usize| job.status != Status::Done || i < job.from || way(i).is_some();
     json!({
         "id": job.id, "project": job.project, "file": job.file, "pipeline": job.pipeline, "title": job.title,
-        "status": job.status, "note": note, "since": job.since,
+        "status": status, "note": note, "since": job.since,
         "steps": job.steps.iter().map(|s| text(s, "title")).collect::<Vec<_>>(),
         "at": job.at, "from": job.from,
         "states": all.clone().map(state).collect::<Vec<_>>(),
         "passed": job.passed,
-        "line": all.clone().collect::<Vec<_>>(), // commands one after the other know no other way
+        "line": all.clone().filter(|i| goes(*i)).collect::<Vec<_>>(),
         "graph": draw::graph(&job.steps),
         "tries": {}, "loop": null, "plan": [], "files": "",
-        "parent": null, "child": null, "children": {},
-        "space": format!("pl-{}", job.id), "terms": vec![Value::Null; job.steps.len()],
+        "parent": job.parent, "child": child.map(|c| &c.id), "children": job.children,
+        "space": format!("pl-{}", job.root), "terms": vec![Value::Null; job.steps.len()],
         "spent": all.map(spent).collect::<Vec<_>>(),
         "total": rounded(end - job.created, 10), "waited": rounded(waited, 10),
         "results": results,
@@ -136,11 +164,19 @@ fn rounded(seconds: f64, to: i64) -> i64 {
 
 /// `pipeflows past`: read from the disk, beside the service.
 pub fn past(project: &str, limit: usize) -> Result<String, String> {
-    let mut jobs: Vec<Job> = jobs().into_values().collect();
-    jobs.retain(|j| j.project == project && j.status == Status::Done);
-    jobs.sort_by(|a, b| b.created.total_cmp(&a.created));
-    let rows: Vec<Value> = jobs.iter().take(limit).map(|j| row(j, None)).collect();
-    Ok(json!({"jobs": rows, "more": jobs.len() > limit}).to_string())
+    let jobs = jobs();
+    let mut newest: Vec<&Job> = jobs.values().filter(|j| j.project == project).collect();
+    newest.sort_by(|a, b| b.created.total_cmp(&a.created));
+    let mut roots: Vec<&str> = newest
+        .iter()
+        .filter(|j| j.id == j.root && j.status == Status::Done)
+        .map(|j| j.id.as_str())
+        .collect();
+    let more = roots.len() > limit;
+    roots.truncate(limit);
+    newest.retain(|j| roots.contains(&j.root.as_str()));
+    let rows = newest.iter().map(|j| row(j, &jobs, &HashMap::new()));
+    Ok(json!({"jobs": rows.collect::<Vec<_>>(), "more": more}).to_string())
 }
 
 /// `pipeflows status`, for people.

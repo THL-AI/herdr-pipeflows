@@ -1,9 +1,9 @@
 //! How a command of a pipeline runs: what it finds around it, and what its end means. See "Commands" in FORMAT.md.
 //! The service and `rehearse` both use this, so that a rehearsal shows what a real run does.
 
-use crate::folders;
 use crate::job::{Job, Outcome, clip};
 use crate::json::{pairs, text, texts};
+use crate::{copy, folders};
 use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -89,7 +89,7 @@ pub fn bash(of: &Value, results: &BTreeMap<String, String>) -> Command {
     command
 }
 
-/// A command that runs, and whose output goes to a file.
+/// A command that runs, and whose output goes to the end of a file.
 pub struct Started {
     child: Child,
     copied: Receiver<io::Result<u64>>,
@@ -97,8 +97,7 @@ pub struct Started {
 
 impl Started {
     /// The output comes through a pipe: a command that writes to /dev/stderr would empty a file.
-    pub fn new(command: &mut Command, log: &Path) -> io::Result<Started> {
-        let mut log = File::create(log)?;
+    pub fn new(command: &mut Command, mut log: File) -> io::Result<Started> {
         let (mut output, input) = io::pipe()?;
         command.stdout(input.try_clone()?).stderr(input);
         let child = command.spawn();
@@ -137,15 +136,39 @@ pub struct Answer {
 
 /// All that a run needs, so that it does not look at the job while the service works with it.
 pub struct Task {
-    command: Command,
+    /// The job of the step, and the one that the user started: the copy of the project and the TMPDIR are of that one.
+    id: String,
+    pub root: String,
     step: Value,
-    /// The folder where the command works. Until each job has its own copy of the project it is an empty one.
-    work: PathBuf,
-    /// The TMPDIR of the job.
-    tmp: PathBuf,
+    results: BTreeMap<String, String>,
+    /// The folder of the user.
+    pub repo: PathBuf,
+    /// The copy of the project, where the commands work.
+    pub work: PathBuf,
+    pub setups: Vec<Value>,
     log: PathBuf,
-    minutes: f64,
+    pub minutes: f64,
     stop: Arc<AtomicBool>,
+}
+
+/// Why a run ended before the command of its step did.
+pub enum Broken {
+    Stopped,
+    /// It took too long.
+    Late(String),
+    Error(String),
+}
+
+impl From<io::Error> for Broken {
+    fn from(e: io::Error) -> Broken {
+        Broken::Error(format!("The step could not run: {e}"))
+    }
+}
+
+impl From<String> for Broken {
+    fn from(why: String) -> Broken {
+        Broken::Error(why)
+    }
 }
 
 /// The file with what the next run of a job prints. The names are in the order of the runs.
@@ -161,58 +184,93 @@ pub fn log(job: &Job) -> PathBuf {
 impl Task {
     pub fn new(job: &Job, minutes: f64, stop: Arc<AtomicBool>) -> Task {
         let step = &job.steps[job.at];
-        let work = folders::work(&job.id);
-        let tmp = folders::tmp(&job.id);
-        let mut command = bash(step, &job.results);
-        command
-            .current_dir(&work)
-            .env("TMPDIR", &tmp)
-            .env("PIPEFLOWS_JOB", &job.id);
         Task {
-            command,
+            id: job.id.clone(),
+            root: job.root.clone(),
             step: step.clone(),
-            work,
-            tmp,
+            results: job.results.clone(),
+            repo: job.repo.clone().into(),
+            work: folders::work(&job.root),
+            setups: job.setups.clone(),
             log: log(job),
             minutes,
             stop,
         }
     }
 
-    pub fn run(mut self) -> Answer {
-        let error = |why: String| Answer {
-            outcome: Outcome::Error,
-            summary: clip(&why, 150),
-            text: why,
-        };
-        match self.wait() {
-            Ok(End::Exit(status)) => match read_ends(&self.log) {
-                Ok(output) => answer(&self.step, exit_code(status), &output),
-                Err(e) => error(format!("cannot read {}: {e}", self.log.display())),
-            },
-            Ok(End::Late) => error(format!("It was stopped after {} minutes", self.minutes)),
-            Ok(End::Stopped) => Answer {
+    pub fn run(self) -> Answer {
+        match self.work() {
+            Ok(answer) => answer,
+            Err(Broken::Stopped) => Answer {
                 outcome: Outcome::Stopped,
                 text: String::new(),
                 summary: "Stopped".into(),
             },
-            Err(e) => error(format!("The command could not run: {e}")),
+            Err(Broken::Late(why) | Broken::Error(why)) => Answer {
+                outcome: Outcome::Error,
+                summary: clip(why.lines().next().unwrap_or(""), 150),
+                text: why,
+            },
         }
     }
 
-    fn wait(&mut self) -> io::Result<End> {
-        let logs = self.log.parent().unwrap_or(&self.log);
-        for folder in [logs, &self.work, &self.tmp] {
-            fs::create_dir_all(folder)?;
+    fn work(&self) -> Result<Answer, Broken> {
+        fs::create_dir_all(self.log.parent().unwrap_or(&self.log))?;
+        fs::create_dir_all(folders::tmp(&self.root))?;
+        File::create(&self.log)?;
+        copy::prepare(self)?;
+        let command = self.at(&self.work, bash(&self.step, &self.results));
+        let (code, output) = self.execute(command, self.minutes)?;
+        Ok(answer(&self.step, code, &output))
+    }
+
+    /// Gives a command what all commands of a job find around them, and the folder where it works.
+    pub fn at(&self, folder: &Path, mut command: Command) -> Command {
+        command
+            .current_dir(folder)
+            .env("TMPDIR", folders::tmp(&self.root))
+            .env("PIPEFLOWS_JOB", &self.id)
+            .stdin(Stdio::null())
+            .process_group(0);
+        command
+    }
+
+    /// Runs a command that has to work out before the step can begin, for so many minutes at most.
+    pub fn must(&self, what: &str, command: Command, minutes: f64) -> Result<(), Broken> {
+        let (code, output) = self.execute(command, minutes).map_err(|why| match why {
+            Broken::Late(why) => Broken::Late(format!("{what}: {why}")),
+            why => why,
+        })?;
+        if code == 0 {
+            return Ok(());
         }
-        let mut started = Started::new(&mut self.command, &self.log)?;
+        let printed = clip(output.trim_end(), 3000);
+        let why = format!("{what} ended with exit code {code}\n{printed}");
+        Err(Broken::Error(why.trim_end().into()))
+    }
+
+    /// The exit code of a command, and what it printed. That also goes to the end of the log.
+    fn execute(&self, command: Command, minutes: f64) -> Result<(i32, String), Broken> {
+        let log = File::options().append(true).open(&self.log)?;
+        let before = log.metadata()?.len();
+        match self.wait(command, log, minutes)? {
+            End::Exit(status) => Ok((exit_code(status), read_ends(&self.log, before)?)),
+            End::Late => Err(Broken::Late(format!(
+                "It was stopped after {minutes} minutes"
+            ))),
+            End::Stopped => Err(Broken::Stopped),
+        }
+    }
+
+    fn wait(&self, mut command: Command, log: File, minutes: f64) -> io::Result<End> {
+        let mut started = Started::new(&mut command, log)?;
         let began = Instant::now();
         loop {
             if let Some(status) = started.over()? {
                 return Ok(End::Exit(status));
             }
             let is_stopped = self.stop.load(Ordering::Relaxed);
-            if is_stopped || began.elapsed().as_secs_f64() > self.minutes * 60.0 {
+            if is_stopped || began.elapsed().as_secs_f64() > minutes * 60.0 {
                 end(&mut started.child)?;
                 return Ok(if is_stopped { End::Stopped } else { End::Late });
             }
@@ -302,13 +360,14 @@ pub fn last_line(output: &str) -> Option<String> {
         .find(|l: &String| !l.is_empty())
 }
 
-/// What a command printed. Of very much only the beginning and the end, which is more than anybody is shown.
-pub fn read_ends(log: &Path) -> io::Result<String> {
+/// What was printed after the first `skip` bytes. Of very much only the beginning and the end, which is more than anybody is shown.
+pub fn read_ends(log: &Path, skip: u64) -> io::Result<String> {
     const END: u64 = 50_000;
     let mut file = File::open(log)?;
+    file.seek(SeekFrom::Start(skip))?;
     let size = file.metadata()?.len();
     let mut out = vec![];
-    if size > 2 * END {
+    if size - skip > 2 * END {
         file.by_ref().take(END).read_to_end(&mut out)?;
         file.seek(SeekFrom::Start(size - END))?;
     }

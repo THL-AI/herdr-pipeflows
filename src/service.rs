@@ -2,11 +2,11 @@
 
 use crate::command::{self, Answer, Task};
 use crate::job::{Job, Outcome, Run, Status, clip, now};
-use crate::{folders, json, state};
+use crate::{copy, folders, job, json, state};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -31,7 +31,7 @@ pub struct Running {
 
 struct Service {
     settings: Settings,
-    /// All that are not over, and those that ended in the last day, by id.
+    /// Those that are in the state, by id.
     jobs: BTreeMap<String, Job>,
     /// The jobs as they are on the disk.
     saved: BTreeMap<String, Job>,
@@ -94,7 +94,7 @@ impl Service {
     fn load() -> Result<Service, String> {
         let feed = json::read_or(&folders::home().join("events.json"), json!([]))?;
         let mut jobs = state::jobs();
-        jobs.retain(|_, job| state::is_shown(job));
+        state::retain_shown(&mut jobs);
         let saved = jobs.clone();
         for job in jobs.values_mut().filter(|j| j.status == Status::Working) {
             // The service before this one had no time to end well.
@@ -115,6 +115,7 @@ impl Service {
 
     fn tick(&mut self) -> Result<(), String> {
         let taken = self.inbox();
+        self.calls();
         self.launch();
         self.save()?;
         // Only now, or a crash could lose what they said.
@@ -158,11 +159,53 @@ impl Service {
         self.feed.truncate(200);
     }
 
+    /// Starts the pipelines that are called, and goes on with the caller when one is done.
+    fn calls(&mut self) {
+        let mut calling: Vec<Job> = self.jobs.values().cloned().collect();
+        calling.retain(|j| j.status == Status::Calling);
+        for mut job in calling {
+            let step = job.steps[job.at].clone();
+            let (id_of_step, title) = (json::text(&step, "id"), json::text(&step, "title"));
+            match job.child(&self.jobs).cloned() {
+                None => {
+                    // Always the same id, so that a crash between two writes cannot start it twice.
+                    let id = format!("{}-{id_of_step}", job.id);
+                    match job::call(&job, id.clone()) {
+                        Ok(child) => {
+                            let text = format!("{title} started, by {}", child.pipeline);
+                            self.tell(&child, &text, "plain");
+                            job.children.insert(id_of_step.into(), id.clone());
+                            self.jobs.insert(id, child);
+                        }
+                        Err(why) => {
+                            let ask = format!("{title} could not be called. Try again?");
+                            self.stuck(&mut job, &ask, &why);
+                        }
+                    }
+                }
+                Some(child) if child.status == Status::Done => {
+                    job.runs.push(Run {
+                        step: id_of_step.into(),
+                        outcome: Outcome::Done,
+                        summary: format!("{}: done", child.pipeline),
+                        start: child.created,
+                        end: child.since,
+                    });
+                    self.go_on(&mut job, "", child.answer());
+                }
+                Some(_) => {}
+            }
+            self.jobs.insert(job.id.clone(), job);
+        }
+    }
+
     /// Starts what has a place. What was started first is finished first.
     fn launch(&mut self) {
         let mut queued: Vec<Job> = self.jobs.values().cloned().collect();
         queued.retain(|j| j.status == Status::Queued);
-        queued.sort_by(|a, b| a.created.total_cmp(&b.created));
+        // A called pipeline is as old as the job that the user started.
+        let age = |j: &Job| self.jobs.get(&j.root).unwrap_or(j).created;
+        queued.sort_by(|a, b| age(a).total_cmp(&age(b)));
         let free = (self.settings.max_parallel as usize).saturating_sub(self.running.len());
         for mut job in queued.into_iter().take(free) {
             job.status = Status::Working;
@@ -214,32 +257,58 @@ impl Service {
                     self.stuck(&mut job, &ask, &answer.text);
                 }
             }
+            Outcome::Failed if json::has(&step, "else") => {
+                self.tell(&job, &answer.summary, "back");
+                self.go_on(&mut job, "else", answer.text);
+            }
             Outcome::Failed => {
                 let ask = format!("{title} did not work out. Try again?");
                 self.stuck(&mut job, &ask, &answer.text);
             }
             Outcome::Done => {
-                job.errors = 0;
-                job.results
-                    .insert(json::text(&step, "gives").into(), answer.text);
-                job.passed.insert(id_of_step.into(), String::new());
-                job.at += 1;
                 self.tell(&job, &answer.summary, "good");
-                if job.at == job.steps.len() {
-                    self.finish(&mut job);
-                }
+                self.go_on(&mut job, "", answer.text);
             }
         }
         self.jobs.insert(id, job);
     }
 
+    /// The step is over with this result, by its usual way or by `else`, which always leads to the end.
+    fn go_on(&mut self, job: &mut Job, way: &str, result: String) {
+        let step = &job.steps[job.at];
+        let (id, gives) = (json::text(step, "id"), json::text(step, "gives"));
+        job.passed.insert(id.into(), way.into());
+        job.results.insert(gives.into(), result);
+        job.errors = 0;
+        job.at = if way == "else" {
+            job.steps.len()
+        } else {
+            job.at + 1
+        };
+        if job.at < job.steps.len() {
+            job.arrive();
+        } else {
+            self.finish(job);
+        }
+    }
+
     fn finish(&mut self, job: &mut Job) {
         job.status = Status::Done;
+        job.since = now();
+        if job.parent.is_some() {
+            // The copy and the TMPDIR belong to the job that the user started.
+            self.tell(job, &format!("{} is finished", job.pipeline), "good");
+            return;
+        }
         self.tell(job, "Finished", "good");
-        for folder in [folders::work(&job.id), folders::tmp(&job.id)] {
-            if let Err(e) = fs::remove_dir_all(&folder) {
-                eprintln!("{} stays: {e}", folder.display());
-            }
+        for text in copy::remove(&job.id, Path::new(&job.repo)) {
+            self.tell(job, &text, "you");
+        }
+        let tmp = folders::tmp(&job.id);
+        if tmp.exists()
+            && let Err(e) = fs::remove_dir_all(&tmp)
+        {
+            eprintln!("{} stays: {e}", tmp.display());
         }
     }
 
@@ -262,7 +331,7 @@ impl Service {
                 self.saved.insert(id.clone(), job.clone());
             }
         }
-        self.jobs.retain(|_, job| state::is_shown(job));
+        state::retain_shown(&mut self.jobs);
         self.saved.retain(|id, _| self.jobs.contains_key(id));
         let view = state::view(&self.jobs, &self.running, &self.feed, &self.settings);
         let is_same = view == self.shown.0;

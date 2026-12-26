@@ -29,9 +29,15 @@ impl Service {
 }
 
 fn serve(d: &Path) -> Service {
+    serve_with(d, &[])
+}
+
+/// The same, with more variables.
+fn serve_with(d: &Path, more: &[(&str, &Path)]) -> Service {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
     command
         .arg("serve")
+        .envs(more.iter().copied())
         .env("PIPEFLOWS_HOME", d.join("home"))
         .env("CLAUDECODE", "1")
         .stderr(Stdio::null());
@@ -60,9 +66,40 @@ fn job(d: &Path, id: &str, status: &str) -> Value {
     })
 }
 
+/// Runs a command in the folder of the user, and returns what it prints.
+fn in_shop(d: &Path, run: &str) -> String {
+    let mut bash = Command::new("bash");
+    bash.args(["-ec", run]).current_dir(d.join("shop"));
+    // Not a repo around the tests, should `shop` not be one.
+    bash.env("GIT_CEILING_DIRECTORIES", d);
+    let done = bash.output().unwrap();
+    let why = String::from_utf8_lossy(&done.stderr);
+    assert!(done.status.success(), "{run}: {why}");
+    String::from_utf8(done.stdout).unwrap()
+}
+
+/// Makes the project a repo, which every job needs. It has no remote.
+fn make_repo(d: &Path) {
+    in_shop(
+        d,
+        "git init -q -b main; git config user.name t; git config user.email t@t; printf '.pipeflows\n*.ignored\n' > .gitignore; echo one > a.txt; git add .; git commit -qm one",
+    );
+}
+
 /// Begins a job of a pipeline with these commands. Each needs what the one before gives.
 fn start(d: &Path, commands: &[&str], more: &[&str]) -> String {
+    start_with(d, commands, json!({}), more)
+}
+
+/// The same, with a `setup`.
+fn start_with(d: &Path, commands: &[&str], setup: Value, more: &[&str]) -> String {
+    if !d.join("shop/.git").exists() {
+        make_repo(d);
+    }
     let mut p: Value = serde_json::from_str(&pipeline("p", command("true"))).unwrap();
+    if setup != json!({}) {
+        p["setup"] = setup;
+    }
     p["steps"] = commands
         .iter()
         .enumerate()
@@ -124,7 +161,7 @@ fn a_command_gets_what_it_needs_and_leaves_nothing() {
 #[test]
 fn a_command_that_takes_too_long_ends_with_all_it_has_started() {
     let d = folder("long");
-    fs::write(d.join("home/settings.json"), r#"{"stepMinutes": 0.005}"#).unwrap();
+    fs::write(d.join("home/settings.json"), r#"{"stepMinutes": 0.02}"#).unwrap();
     let _service = serve(&d);
     let id = start(
         &d,
@@ -241,4 +278,409 @@ fn a_start_in_the_middle_and_what_start_refuses() {
     fs::write(d.join(file), pipeline("p", ask)).unwrap();
     let (code, _, err) = run(&d, &["start", "--file", file, "x"]);
     assert_eq!((code, err.contains("kind human")), (1, true), "{err}");
+}
+
+/// The line in the feed about work that is kept.
+fn kept(d: &Path, id: &str) -> bool {
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    let mut feed = state["feed"].as_array().unwrap().iter();
+    let is_said = feed.any(|e| {
+        e["job"] == id
+            && e["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Its work is kept in")
+    });
+    assert_eq!(is_said, d.join("home/work").join(id).exists(), "{id}");
+    is_said
+}
+
+#[test]
+fn work_that_is_on_no_branch_is_kept() {
+    let d = folder("kept");
+    make_repo(&d);
+    // The user has work of their own, and does not want to see new files.
+    in_shop(
+        &d,
+        "git config status.showUntrackedFiles no; git checkout -qb mine; echo mine > a.txt; echo x > new",
+    );
+    let before = in_shop(
+        &d,
+        "git status -b --porcelain -uall; git rev-parse HEAD; cat a.txt",
+    );
+    let _service = serve(&d);
+    for (run, is_kept) in [
+        ("cat a.txt; echo x > x.ignored", false),
+        (
+            "git checkout -qb side; echo x > a.txt; git commit -qam x",
+            false,
+        ),
+        ("echo x > other", true),
+        ("echo x > a.txt", true),
+        ("echo x > a.txt; git commit -qam x", true),
+    ] {
+        let id = start(&d, &[run], &["x"]);
+        job(&d, &id, "done");
+        assert_eq!(kept(&d, &id), is_kept, "{run}");
+        assert!(!d.join("home/tmp").join(&id).exists());
+        if run.starts_with("cat") {
+            assert_eq!(printed(&d, &id, "001-s0"), "one\n");
+        }
+    }
+    let after = in_shop(
+        &d,
+        "git status -b --porcelain -uall; git rev-parse HEAD; cat a.txt",
+    );
+    assert_eq!(before, after);
+    assert_eq!(in_shop(&d, "git show side:a.txt"), "x\n");
+}
+
+/// So a hook or an alias of git starts the service.
+#[test]
+fn a_git_that_points_to_the_project_does_no_harm() {
+    let d = folder("pointed");
+    make_repo(&d);
+    let look = "git status -b --porcelain -uall; git rev-parse HEAD; cksum .git/index";
+    let before = in_shop(&d, look);
+    let git = d.join("shop/.git");
+    let _service = serve_with(
+        &d,
+        &[("GIT_DIR", &git), ("GIT_INDEX_FILE", &git.join("index"))],
+    );
+    for (run, is_kept) in [
+        ("git add .; git rev-parse --show-toplevel", false),
+        ("git commit -q --allow-empty -m x", true),
+    ] {
+        let id = start_with(&d, &[run], json!({"run": "git status"}), &["x"]);
+        job(&d, &id, "done");
+        assert_eq!(kept(&d, &id), is_kept, "{run}");
+        assert_eq!(in_shop(&d, look), before, "{run}");
+        if !is_kept {
+            let work = d.join("home/work").join(&id);
+            assert!(printed(&d, &id, "001-s0").ends_with(&format!("{}\n", work.display())));
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_was_cut_short_is_made_anew() {
+    let d = folder("short");
+    let id = start(&d, &["cat a.txt; git status --short"], &["x"]);
+    let work = d.join("home/work").join(&id);
+    // As a computer without power leaves it: git knows the copy and holds it locked, and files are missing.
+    let work = work.display();
+    in_shop(
+        &d,
+        &format!("git worktree add -q --lock --detach {work}; rm {work}/a.txt"),
+    );
+    let _service = serve(&d);
+    job(&d, &id, "done");
+    assert_eq!(printed(&d, &id, "001-s0"), "one\n");
+    assert!(!kept(&d, &id));
+    assert_eq!(in_shop(&d, "git worktree list").lines().count(), 1);
+}
+
+#[test]
+fn a_service_that_is_killed_while_a_job_ends_loses_no_work() {
+    for is_kept in [true, false] {
+        let d = folder(&format!("ends-{is_kept}"));
+        let run =
+            "ls; until [ -e ../go ]; do sleep 0.05; done; [ ! -e ../keep ] || echo x > work.txt";
+        if is_kept {
+            fs::create_dir_all(d.join("home/work")).unwrap();
+            fs::write(d.join("home/work/keep"), "").unwrap();
+        }
+        let id = start(&d, &[run], &["x"]);
+        let mut service = serve(&d);
+        job(&d, &id, "working");
+        let file = d.join(format!("home/jobs/{id}.json"));
+        let working = fs::read_to_string(&file).unwrap();
+        fs::write(d.join("home/work/go"), "").unwrap();
+        job(&d, &id, "done");
+        assert_eq!(kept(&d, &id), is_kept);
+        service.end("-TERM");
+
+        // As if it was killed before it could write that the job is done.
+        fs::write(&file, working).unwrap();
+        let work = d.join("home/work").join(&id);
+        if !is_kept {
+            // And in the middle of removing the copy.
+            let work = work.display();
+            in_shop(
+                &d,
+                &format!(
+                    "git worktree add -q --detach {work}.old/1; rm {work}.old/1/a.txt; echo '[]' > {work}.json"
+                ),
+            );
+        }
+        fs::remove_file(d.join("home/logs").join(&id).join("001-s0.log")).unwrap();
+        let _service = serve(&d);
+        until("the step has run again", || {
+            let text = fs::read_to_string(&file).unwrap();
+            text.contains("\"done\"").then_some(())
+        });
+        job(&d, &id, "done");
+        let there = if is_kept {
+            "a.txt\nwork.txt\n"
+        } else {
+            "a.txt\n"
+        };
+        assert_eq!(printed(&d, &id, "001-s0"), there);
+        assert_eq!(kept(&d, &id), is_kept);
+        assert_eq!(work.join("work.txt").exists(), is_kept);
+        let copies = in_shop(&d, "git worktree list").lines().count();
+        assert_eq!(copies, 1 + usize::from(is_kept));
+        assert!(!d.join(format!("home/work/{id}.old")).exists());
+    }
+}
+
+/// Gives the user their rights back at the end, also when the test fails, or the folder could not be emptied for the next run.
+struct Rights<'a>(&'a Path);
+
+impl Drop for Rights<'_> {
+    fn drop(&mut self) {
+        let mut chmod = Command::new("chmod");
+        let _ = chmod.args(["-R", "u+w"]).arg(self.0).status();
+    }
+}
+
+#[test]
+fn leftovers_that_cannot_be_deleted_are_told_and_stop_no_new_copy() {
+    let d = folder("leftovers");
+    let _rights = Rights(&d);
+    let read_only = "mkdir -p mod.ignored/a; echo x > mod.ignored/a/f; chmod 555 mod.ignored/a";
+    let run = format!("ls; until [ -e ../go ]; do sleep 0.05; done; {read_only}");
+    let id = start(&d, &[&run], &["x"]);
+    let file = d.join(format!("home/jobs/{id}.json"));
+    let old = d.join(format!("home/work/{id}.old"));
+    let mut service = serve(&d);
+    job(&d, &id, "working");
+    let working = fs::read_to_string(&file).unwrap();
+    fs::write(d.join("home/work/go"), "").unwrap();
+    // The second time as if the service was killed before it could write that the job is done.
+    for times in 1..=2 {
+        job(&d, &id, "done");
+        assert!(!kept(&d, &id));
+        let left = old.join(format!("{times}/mod.ignored/a"));
+        if times == 1 && !left.exists() {
+            let mut user = Command::new("id");
+            let user = user.arg("-u").output().unwrap().stdout;
+            assert_eq!(user, b"0\n", "only root can delete it");
+            return;
+        }
+        assert!(left.join("f").exists());
+        let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+        let said = format!(
+            "Leftovers that could not be deleted are in {}.",
+            old.display()
+        );
+        assert_eq!(state.matches(&said).count(), times);
+        service.end("-TERM");
+        assert_eq!(in_shop(&d, "git worktree list").lines().count(), 1);
+        if times == 1 {
+            fs::write(&file, &working).unwrap();
+            fs::remove_file(d.join("home/logs").join(&id).join("001-s0.log")).unwrap();
+            service = serve(&d);
+            until("the step has run again", || {
+                let text = fs::read_to_string(&file).unwrap();
+                (!text.contains("\"working\"") && text.contains("\"done\"")).then_some(())
+            });
+        }
+    }
+    assert_eq!(printed(&d, &id, "001-s0"), "a.txt\n");
+}
+
+/// Gives the project a remote, `d/remote`, and fetches from it once.
+fn make_remote(d: &Path) {
+    make_repo(d);
+    in_shop(
+        d,
+        "git clone -q --bare . ../remote; git remote add origin ../remote; git fetch -q; git remote set-head origin --auto > /dev/null",
+    );
+}
+
+#[test]
+fn a_remote_that_hangs_holds_up_nobody_else() {
+    let d = folder("hangs");
+    make_remote(&d);
+    in_shop(
+        &d,
+        "git config remote.origin.uploadpack \"echo x >> '$PWD/../fetches'; sleep 60; false\"",
+    );
+    let fetches = || {
+        let text = fs::read_to_string(d.join("fetches")).unwrap_or_default();
+        text.lines().count()
+    };
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
+    let hanging = start(&d, &["true"], &["x"]);
+    let mut service = serve(&d);
+    until("it fetches", || (fetches() == 1).then_some(()));
+    // Another project, without a remote.
+    in_shop(
+        &d,
+        "mkdir ../other; cp -R .pipeflows ../other; cd ../other; git init -q; git config user.name t; git config user.email t@t; git commit -q --allow-empty -m one",
+    );
+    let (code, out, err) = run(&d, &["start", "--file", "other/.pipeflows/p.json", "x"]);
+    assert_eq!(code, 0, "{err}");
+    job(&d, out.trim(), "done");
+    job(&d, &hanging, "working");
+    assert_eq!(fetches(), 1);
+    service.end("-TERM");
+
+    // Once for each run of the step, and then the user is asked.
+    fs::write(d.join("home/settings.json"), r#"{"stepMinutes": 0.02}"#).unwrap();
+    let _service = serve(&d);
+    job(&d, &hanging, "waiting");
+    assert_eq!(fetches(), 3);
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    assert!(state.contains("git fetch: It was stopped after 0.02 minutes"));
+}
+
+#[test]
+fn a_fetch_that_is_locked_out_is_tried_again() {
+    let d = folder("locked");
+    make_remote(&d);
+    in_shop(
+        &d,
+        "git commit -q --allow-empty -m two; git -C ../remote fetch -q ../shop main:main; touch .git/refs/remotes/origin/main.lock",
+    );
+    let id = start(&d, &["git log -1 --format=%s"], &["x"]);
+    let _service = serve(&d);
+    until("git says so", || {
+        let log = d.join(format!("home/logs/{id}/001-s0.log"));
+        let text = fs::read_to_string(log).ok()?;
+        text.contains("lock").then_some(())
+    });
+    fs::remove_file(d.join("shop/.git/refs/remotes/origin/main.lock")).unwrap();
+    let j = job(&d, &id, "done");
+    assert_eq!(j["results"].as_array().unwrap().len(), 1);
+    assert!(printed(&d, &id, "001-s0").ends_with("two\n"));
+}
+
+#[test]
+fn what_setup_brings_and_refuses() {
+    let d = folder("setup");
+    make_repo(&d);
+    in_shop(
+        &d,
+        "mkdir -p deps.ignored/bin; echo tool > deps.ignored/tool; ln -s ../tool deps.ignored/bin/tool; touch -d 2020-01-01 deps.ignored/tool 2> /dev/null || touch -t 202001010000 deps.ignored/tool",
+    );
+    let setup = json!({"copy": ["deps.*"], "run": "echo installing; echo ran >> runs.ignored"});
+    let look = "cat runs.ignored deps.ignored/bin/tool; readlink deps.ignored/bin/tool; [ deps.ignored/tool -ot a.txt ] && echo old; echo ran-by-a-step >> deps.ignored/tool";
+    let mut service = serve(&d);
+    let id = start_with(
+        &d,
+        &[
+            look,
+            "cat deps.ignored/tool; until [ -e ../go ]; do sleep 0.05; done",
+            "cat runs.ignored; echo \"$IN_OUT_1\"",
+        ],
+        setup,
+        &["x"],
+    );
+    until("the second step runs", || {
+        let log = d.join(format!("home/logs/{id}/002-s1.log"));
+        fs::read_to_string(log).ok().filter(|t| !t.is_empty())
+    });
+    // Another service goes on in the same copy.
+    service.end("-TERM");
+    fs::write(d.join("home/work/go"), "").unwrap();
+    let _service = serve(&d);
+    job(&d, &id, "done");
+    assert_eq!(
+        printed(&d, &id, "001-s0"),
+        "installing\nran\ntool\n../tool\nold\n"
+    );
+    assert_eq!(
+        printed(&d, &id, "004-s2"),
+        "ran\nexit code 0\ntool\nran-by-a-step\n"
+    );
+
+    // The copy has it already, but the format wants an error.
+    let id = start_with(&d, &["true"], json!({"copy": ["a.txt"]}), &["x"]);
+    let j = job(&d, &id, "waiting");
+    assert_eq!(j["results"][1]["outcome"], "error");
+    assert!(
+        j["results"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not ignore a.txt")
+    );
+}
+
+#[test]
+fn a_called_pipeline_works_in_the_copy_of_its_caller() {
+    let d = folder("calls");
+    make_repo(&d);
+    let write = |name: &str, setup: &str, steps: Value| {
+        let p = json!({"name": name, "about": "x", "input": "x", "setup": {"run": setup}, "steps": steps});
+        fs::write(
+            d.join(format!("shop/.pipeflows/{name}.json")),
+            p.to_string(),
+        )
+        .unwrap();
+    };
+    let step = |id: &str, needs: &str, run: &str| json!({"id": id, "title": id, "kind": "check", "needs": [needs], "gives": format!("{id}-out"), "run": run});
+    let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "subbed"});
+    let mut look = step(
+        "look",
+        "input",
+        "cat setup.ignored; pwd; echo \"$IN_INPUT $TMPDIR\"; exit 1",
+    );
+    look["else"] = json!("end");
+    write(
+        "outer",
+        "echo outer >> setup.ignored",
+        json!([call, step("last", "subbed", "echo \"$IN_SUBBED\"")]),
+    );
+    write(
+        "inner",
+        "echo inner >> setup.ignored",
+        json!([look, step("never", "input", "true")]),
+    );
+    let _service = serve(&d);
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    let j = job(&d, id, "done");
+    let inner = job(&d, j["children"]["sub"].as_str().unwrap(), "done");
+    assert_eq!(
+        (&inner["parent"], &inner["space"]),
+        (&json!(id), &j["space"])
+    );
+    assert_eq!(
+        (&inner["states"], &inner["line"], &inner["at"]),
+        (&json!(["failed", ""]), &json!([0]), &json!(2))
+    );
+    assert_eq!(
+        (&j["states"], &j["child"]),
+        (&json!(["done", "done"]), &Value::Null)
+    );
+    let home = d.join("home").display().to_string();
+    let expected = format!(
+        "The pipeline `inner` is done.\n\n## look-out\n\nexit code 1\nouter\ninner\n{home}/work/{id}\nit {home}/tmp/{id}\n"
+    );
+    assert_eq!(printed(&d, id, "002-last"), expected);
+    let (_, out, _) = run(&d, &["past", "shop", "1"]);
+    let past: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (past["jobs"].as_array().unwrap().len(), &past["more"]),
+        (2, &json!(false))
+    );
+
+    // One that waits below makes its caller wait too, and the card says whose it is.
+    write("inner", "true", json!([step("look", "input", "exit 1")]));
+    let (_, out, _) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    let id = out.trim();
+    let j = job(&d, id, "waiting");
+    assert_eq!(
+        (&j["states"], &j["child"]),
+        (&json!(["wait", ""]), &j["children"]["sub"])
+    );
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    let card = &state["cards"][0];
+    assert_eq!((&card["root"], &card["job"]), (&json!(id), &j["child"]));
+    assert_eq!(card["work"], format!("{home}/work/{id}"));
 }

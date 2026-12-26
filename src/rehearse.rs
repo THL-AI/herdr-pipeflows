@@ -178,7 +178,7 @@ fn attended(command: &mut Command, log: &Path) -> io::Result<(i32, String)> {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()?;
-    let mut started = Started::new(command, log)?;
+    let mut started = Started::new(command, fs::File::create(log)?)?;
     writeln!(alive, "{}", started.group())?;
     let status = loop {
         match started.over()? {
@@ -377,7 +377,7 @@ fn setup(case: &Case, p: &Value) -> Result<Vec<String>, String> {
     let work = case.folder.join("work");
     let files = texts(setup, "copy");
     let (_, own) = folders::repo_of(&case.file)?;
-    copy::bring(&files, Path::new(&own), &work)?;
+    copy::bring(&files, Path::new(&own), &work, copy::copy_all)?;
     let copied = match files.is_empty() {
         true => "nothing".into(),
         false => files.join(", "),
