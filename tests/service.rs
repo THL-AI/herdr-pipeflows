@@ -145,7 +145,7 @@ fn a_failure_asks_the_user_and_holds_no_place() {
     let _service = serve(&d);
     let bad = start(
         &d,
-        &["echo looked; echo it is red >&2; exit 3", "true"],
+        &["echo looked; echo it is red > /dev/stderr; exit 3", "true"],
         &["x"],
     );
     let good = start(&d, &["true"], &["x"]);

@@ -114,7 +114,7 @@ impl Service {
     }
 
     fn tick(&mut self) -> Result<(), String> {
-        let taken = self.inbox()?;
+        let taken = self.inbox();
         self.launch();
         self.save()?;
         // Only now, or a crash could lose what they said.
@@ -126,7 +126,7 @@ impl Service {
     }
 
     /// Does what the commands say, the oldest first, and returns their files.
-    fn inbox(&mut self) -> Result<Vec<PathBuf>, String> {
+    fn inbox(&mut self) -> Vec<PathBuf> {
         let files = folders::files(&folders::home().join("inbox"));
         for file in &files {
             let done = json::read(file).and_then(|c| self.obey(&c));
@@ -134,7 +134,7 @@ impl Service {
                 eprintln!("{}: {why}", file.display());
             }
         }
-        Ok(files)
+        files
     }
 
     fn obey(&mut self, command: &Value) -> Result<(), String> {

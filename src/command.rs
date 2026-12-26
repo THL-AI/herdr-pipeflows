@@ -9,8 +9,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long a command may clean up after itself when it is stopped.
@@ -103,19 +103,29 @@ impl Task {
         }
     }
 
-    /// The output goes straight into the log, so nobody has to wait for something that keeps it open.
+    /// The output comes through a pipe: a command that writes to /dev/stderr would empty a file.
     fn wait(&mut self) -> io::Result<End> {
         let logs = self.log.parent().unwrap_or(&self.log);
         for folder in [logs, &self.work, &self.tmp] {
             fs::create_dir_all(folder)?;
         }
-        let log = File::create(&self.log)?;
-        self.command.stdout(log.try_clone()?).stderr(log);
-        let mut child = self.command.spawn()?;
+        let mut log = File::create(&self.log)?;
+        let (mut output, input) = io::pipe()?;
+        self.command.stdout(input.try_clone()?).stderr(input);
+        let child = self.command.spawn();
+        // Our own ends of the pipe have to go, or it never comes to its end.
+        self.command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = child?;
+        let (sender, copied) = mpsc::channel();
+        std::thread::spawn(move || sender.send(io::copy(&mut output, &mut log)));
         let began = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
                 signal(&child, libc::SIGKILL); // what it has left running
+                // Something that has left the group may keep the pipe open. Nobody waits for that.
+                if let Ok(copied) = copied.recv_timeout(Duration::from_secs(2)) {
+                    copied?;
+                }
                 return Ok(End::Exit(status));
             }
             let is_stopped = self.stop.load(Ordering::Relaxed);
