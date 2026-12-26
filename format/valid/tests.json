@@ -1,0 +1,80 @@
+{
+  "format": 1,
+  "name": "tests",
+  "about": "Tests a branch",
+  "inputs": {
+    "branch": "the branch to test"
+  },
+  "gives": [
+    "report"
+  ],
+  "single": true,
+  "hook": "branch-ready",
+  "mcp": false,
+  "setup": {
+    "copy": [
+      ".env"
+    ]
+  },
+  "steps": [
+    {
+      "id": "run",
+      "title": "Run the tests",
+      "kind": "check",
+      "needs": [
+        "branch"
+      ],
+      "gives": "report",
+      "run": "npm test"
+    },
+    {
+      "id": "sum-up",
+      "title": "Sum up",
+      "kind": "agent",
+      "needs": [
+        "report"
+      ],
+      "gives": "words",
+      "do": "Say in two lines what failed."
+    },
+    {
+      "id": "ok",
+      "title": "Good words?",
+      "kind": "human",
+      "needs": [
+        "words"
+      ],
+      "gives": "yes",
+      "ask": "Is it clear?",
+      "back": {
+        "to": "sum-up",
+        "max": 2
+      }
+    },
+    {
+      "id": "links",
+      "title": "Links",
+      "kind": "check",
+      "needs": [
+        "words"
+      ],
+      "gives": "links",
+      "run": "./links",
+      "back": {
+        "to": "sum-up",
+        "max": 1
+      }
+    },
+    {
+      "id": "post",
+      "title": "Post it",
+      "kind": "check",
+      "needs": [
+        "words"
+      ],
+      "gives": "posted",
+      "run": "./post",
+      "else": "end"
+    }
+  ]
+}

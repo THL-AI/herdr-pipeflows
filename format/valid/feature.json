@@ -1,0 +1,210 @@
+{
+  "name": "feature",
+  "about": "From a ticket to a merged change",
+  "inputs": {
+    "ticket": "the number of an issue",
+    "kind-of-work": "bug or idea"
+  },
+  "agent": "claude --model opus",
+  "mcp": true,
+  "single": false,
+  "setup": {
+    "copy": [
+      ".env",
+      "apps/*/.env"
+    ],
+    "run": "npm ci"
+  },
+  "steps": [
+    {
+      "id": "sort",
+      "title": "Sort",
+      "kind": "route",
+      "needs": [
+        "kind-of-work"
+      ],
+      "gives": "sorted",
+      "to": {
+        "bug": "fix",
+        "an idea": "spec",
+        "nothing": "end"
+      },
+      "run": "echo \"$IN_KIND_OF_WORK\""
+    },
+    {
+      "id": "spec",
+      "title": "Spec",
+      "kind": "agent",
+      "needs": [
+        "ticket"
+      ],
+      "gives": "plan",
+      "do": "Agree with the user on what to build.",
+      "talk": true,
+      "next": "build"
+    },
+    {
+      "id": "fix",
+      "title": "Find the cause",
+      "kind": "agent",
+      "needs": [
+        "ticket"
+      ],
+      "gives": "plan",
+      "do": "Find the cause.",
+      "skill": "tools:debug",
+      "else": "reply",
+      "next": "build"
+    },
+    {
+      "id": "build",
+      "title": "Build",
+      "kind": "agent",
+      "needs": [
+        "plan"
+      ],
+      "gives": "branch",
+      "do": "Build it on a new branch.",
+      "fresh": false
+    },
+    {
+      "id": "tests",
+      "title": "Tests",
+      "kind": "pipeline",
+      "pipeline": "tests",
+      "with": {
+        "branch": "branch"
+      },
+      "gives": "report",
+      "back": {
+        "to": "build",
+        "max": 3
+      }
+    },
+    {
+      "id": "review",
+      "title": "Review",
+      "kind": "agent",
+      "needs": [
+        "plan",
+        "branch"
+      ],
+      "gives": "review",
+      "do": "Review it.",
+      "agent": "codex --model=x/y:z@1",
+      "fresh": true,
+      "back": {
+        "to": "build",
+        "max": 10
+      }
+    },
+    {
+      "id": "size",
+      "title": "How big?",
+      "kind": "route",
+      "needs": [
+        "branch"
+      ],
+      "to": {
+        "small": "merge",
+        "big": "look"
+      },
+      "do": "Is it small?",
+      "skill": "size",
+      "agent": "claude"
+    },
+    {
+      "id": "look",
+      "title": "Your OK — готово?",
+      "kind": "human",
+      "needs": [
+        "review"
+      ],
+      "gives": "yes",
+      "ask": "Merge it?",
+      "try": "npm start",
+      "next": "merge",
+      "else": "reply"
+    },
+    {
+      "id": "merge",
+      "title": "Merge",
+      "kind": "check",
+      "needs": [
+        "branch",
+        "report"
+      ],
+      "gives": "merged",
+      "run": "git push origin HEAD:main",
+      "next": "last"
+    },
+    {
+      "id": "reply",
+      "title": "Say why not",
+      "kind": "check",
+      "needs": [
+        "ticket",
+        "review"
+      ],
+      "gives": "merged",
+      "run": "gh issue comment \"$IN_TICKET\" --body \"$IN_REVIEW\"",
+      "next": "last"
+    },
+    {
+      "id": "last",
+      "title": "Another way out",
+      "kind": "route",
+      "needs": [
+        "merged"
+      ],
+      "to": {
+        "yes": "part",
+        "no": "end"
+      }
+    },
+    {
+      "id": "part",
+      "title": "Part",
+      "kind": "pipeline",
+      "pipeline": "part",
+      "with": {
+        "input": "merged"
+      },
+      "gives": "done",
+      "next": "end",
+      "else": "end"
+    }
+  ],
+  "on": [
+    {
+      "when": "started",
+      "title": "Label on",
+      "needs": [
+        "ticket"
+      ],
+      "run": "echo on"
+    },
+    {
+      "when": "waiting",
+      "title": "Ring",
+      "run": "echo \"$EVENT_TEXT\""
+    },
+    {
+      "when": "back",
+      "title": "Count",
+      "run": "echo back"
+    },
+    {
+      "when": "done",
+      "hook": "branch-ready",
+      "with": {
+        "branch": "branch"
+      }
+    },
+    {
+      "when": "ended",
+      "title": "Tell the others",
+      "hook": "feature-over"
+    }
+  ]
+}
