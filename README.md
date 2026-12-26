@@ -8,4 +8,6 @@ Pipelines of agent steps for Herdr: plain code decides what runs next, an agent 
 - [INTERFACE.md](INTERFACE.md): the command and the files through which the panel, agents and scripts talk with the engine.
 - [exam/](exam): tests from the outside, for any engine: `ENGINE="<command>" exam/run.sh`. They need Python 3.9, git, and neither Herdr nor Claude.
 
+`./check` says whether the repo is sound: format, lints, tests, a build, and the tests of the exam that pass by now, listed in `exam/passing.txt`. It needs Rust with clippy and rustfmt.
+
 License: [MIT](LICENSE)
