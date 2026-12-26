@@ -274,11 +274,11 @@ fn a_start_in_the_middle_and_what_start_refuses() {
         let args = [&["start", "--file", file], args].concat();
         assert_eq!(run(&d, &args).0, code, "{args:?}");
     }
-    let talk = json!({"kind": "agent", "needs": ["input"], "do": "x", "talk": true});
-    fs::write(d.join(file), pipeline("p", talk)).unwrap();
+    let next = json!({"kind": "agent", "needs": ["input"], "do": "x", "next": "end"});
+    fs::write(d.join(file), pipeline("p", next)).unwrap();
     let (code, _, err) = run(&d, &["start", "--file", file, "x"]);
     assert_eq!(
-        (code, err.contains("steps with `talk`")),
+        (code, err.contains("steps with `next`")),
         (1, true),
         "{err}"
     );

@@ -181,7 +181,7 @@ fn row(
         "passed": job.passed,
         "line": all.clone().filter(|i| goes(*i)).collect::<Vec<_>>(),
         "graph": draw::graph(&job.steps),
-        "tries": job.tries, "loop": job.last_return, "plan": job.plan, "files": "",
+        "tries": job.tries, "loop": job.last_return, "plan": job.plan, "files": job.top(jobs).files,
         "parent": job.parent, "child": child.map(|c| &c.id), "children": job.children,
         "space": format!("pl-{}", job.root), "terms": terms,
         "spent": all.map(spent).collect::<Vec<_>>(),
@@ -191,7 +191,7 @@ fn row(
 }
 
 /// What goes on in a step that runs: where the agent is in its checklist, its last words, or what the command printed last.
-fn doing(job: &Job, run: &Running) -> Option<String> {
+pub fn doing(job: &Job, run: &Running) -> Option<String> {
     if !job.is_by_agent() {
         return last_line(&read_ends(&run.log, 0).ok()?);
     }

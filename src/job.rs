@@ -53,6 +53,8 @@ pub struct Job {
     pub briefs: BTreeMap<String, String>,
     /// What the whole job is about, in the words of an agent. Only the job that the user started has it.
     pub about: String,
+    /// How much its copy of the project has changed, for people. Only the job that the user started has it.
+    pub files: String,
     /// Id of a step that is over -> its way.
     pub passed: BTreeMap<String, String>,
     pub runs: Vec<Run>,
@@ -73,7 +75,8 @@ pub struct Job {
     pub interrupted: bool,
     /// Id of a step -> how often it has sent back.
     pub tries: BTreeMap<String, u64>,
-    /// All that was sent back: `from` (id of the step), `why`, `at`.
+    /// Each time that something was to go back: `from` and `to` (ids of steps), `why`, `at`, and whether that was `by_user`.
+    /// `to` is null when it was once too often and the user was asked instead.
     pub returns: Vec<Value>,
     /// The last of these, as the state shows it.
     pub last_return: Option<Value>,
@@ -258,6 +261,7 @@ fn new(
         results,
         briefs: BTreeMap::new(),
         about: String::new(),
+        files: String::new(),
         passed: BTreeMap::new(),
         runs: vec![],
         agent: p["agent"].as_str().unwrap_or("claude").into(),
@@ -319,6 +323,23 @@ impl Job {
         (self.status == Status::Calling).then(|| jobs.get(&self.id_of_child()))?
     }
 
+    pub fn caller<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
+        jobs.get(self.parent.as_ref()?)
+    }
+
+    /// The job that the user started: this one, or the first of those that called.
+    pub fn top<'a>(&'a self, jobs: &'a BTreeMap<String, Job>) -> &'a Job {
+        if self.id == self.root {
+            return self; // the one in the list may be older
+        }
+        jobs.get(&self.root).unwrap_or(self)
+    }
+
+    /// Whether its step is a conversation with the user.
+    pub fn is_talk(&self) -> bool {
+        self.steps[self.at]["talk"] == true
+    }
+
     /// Whether an agent does its step, and not a command.
     pub fn is_by_agent(&self) -> bool {
         self.steps[self.at]["kind"] == "agent"
@@ -337,7 +358,7 @@ impl Job {
     /// Whether its card is about an agent that is still at work.
     pub fn is_held(&self) -> bool {
         let kind = self.card.as_ref().map_or("", |c| text(c, "kind"));
-        kind == "tab" || kind == "late"
+        ["tab", "late", "talk"].contains(&kind)
     }
 
     /// Takes its card away, and counts how long that has waited.
@@ -373,16 +394,21 @@ impl Job {
         self.status == Status::Working || self.is_held()
     }
 
-    /// What a caller gets back.
-    pub fn answer(&self) -> String {
+    /// The names of the results that a caller gets back.
+    pub fn gives_back(&self) -> Vec<&str> {
         let mut gives: Vec<&str> = self.gives.iter().map(String::as_str).collect();
         if gives.is_empty() {
             let passed = |s: &&Value| self.passed.contains_key(text(s, "id"));
             let last = self.steps.iter().rfind(passed);
             gives.extend(last.map(|s| text(s, "gives")));
         }
+        gives
+    }
+
+    /// What a caller gets back.
+    pub fn answer(&self) -> String {
         let mut out = format!("The pipeline `{}` is done.", self.pipeline);
-        for name in gives {
+        for name in self.gives_back() {
             if let Some(result) = self.results.get(name) {
                 out += &format!("\n\n## {name}\n\n{result}");
             }
@@ -442,9 +468,6 @@ fn not_yet(p: &Value, file: &Path, from: usize) -> Option<String> {
     for s in &steps[first..] {
         if s["kind"] == "route" {
             return Some("steps of the kind route".into());
-        }
-        if s["talk"] == true {
-            return Some("steps with `talk`".into());
         }
         if has(s, "next") {
             return Some("steps with `next`".into());
