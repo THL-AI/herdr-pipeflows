@@ -1,0 +1,753 @@
+"""An engine as others see it: only its command, state.json and open.json, as INTERFACE.md says. With real git, a fake Claude and a fake Herdr.
+
+ENGINE="<command>" says which engine; run.sh runs it all."""
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from fakes import BUILD, FAKE, GOOD, HERDR, OK, ONLY, REVIEW, SPEC, TALK, TEST, agent
+
+HERE = Path(__file__).resolve().parent
+ENGINE = shlex.split(os.environ.get("ENGINE", "")) or sys.exit('Which engine? ENGINE="<command>"')
+TEXT = (HERE.parent / "INTERFACE.md").read_text()
+ASK = {"id": "ok", "title": "Your OK", "kind": "human", "needs": ["build-out"], "gives": "yes", "ask": "Fine?", "try": "true"}
+HOOK = {"id": "s", "title": "Look", "kind": "check", "needs": ["n"], "gives": "seen", "run": "echo \"n is $IN_N\""}
+
+
+def fields(heading):
+    """The names in the first column of the first table after a heading."""
+    rows = re.search(r"\n\|.*?(?=\n\n)", TEXT[TEXT.index(f"\n{heading}\n"):], re.S)[0].strip().splitlines()[2:]
+    return {n for r in rows for n in re.findall(r"`([\w]+)`", r.split("|")[1])}
+
+
+class Test(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = d = Path(tmp.name).resolve()
+        self.home, self.repo = d / "home", d / "shop"
+        for name, text in (("claude", FAKE), ("other-agent", FAKE), ("hc", HERDR), ("home/pipeflows", f"#!/bin/sh\nexec {shlex.join(ENGINE)} \"$@\"\n")):
+            (d / name).parent.mkdir(exist_ok=True)
+            (d / name).write_text(text)
+            (d / name).chmod(0o755)
+        self.settings()
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("PIPEFLOWS_", "HC_", "CLAUDE"))}, "HOME": str(d / "me"), "FAKE": str(d), "PIPEFLOWS_HOME": str(self.home), "PIPEFLOWS_CLAUDE": str(d / "claude"),
+                    "PIPEFLOWS_HC": str(d / "hc"), "PIPEFLOWS_APP": shutil.which("true"), "PIPEFLOWS_QUIET": "1",
+                    **{f"GIT_{who}_{what}": "t@t" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
+        subprocess.run(f"git init -q --bare -b main r.git && git init -q -b main shop && cd shop && echo bad > a.txt && git add . && git commit -qm i"
+                       f" && git remote add origin {d}/r.git && git push -q origin main && git remote set-head origin main", shell=True, cwd=d, check=True, env=self.env)
+        (self.repo / ".pipeflows").mkdir()
+        self.service = None
+        self.addCleanup(self.close)
+
+    def settings(self, **more):
+        (self.home / "settings.json").write_text(json.dumps({"quietSeconds": 3, "pollSeconds": 0.03, **more}))
+
+    def close(self):
+        self.leave()
+        for t in (self.d / "terms").glob("*"):
+            subprocess.run([self.d / "hc", "kill", t.name], env=self.env)
+
+    def serve(self):
+        self.service = subprocess.Popen([self.home / "pipeflows", "serve"], env=self.env, start_new_session=True, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+    def leave(self):
+        if self.service:
+            self.service.send_signal(signal.SIGTERM)
+            self.service.wait(15)
+            self.service = None
+
+    def run_(self, *args, code=0, text="", **env):
+        r = subprocess.run([self.home / "pipeflows", *map(str, args)], input=text, capture_output=True, text=True, cwd=self.repo, env={**self.env, **env})
+        self.assertEqual(r.returncode, code, f"{args}: {r.stdout}{r.stderr}")
+        return r.stdout.strip() if not code else r.stderr
+
+    def file(self, name, *steps, **more):
+        f = self.repo / ".pipeflows" / f"{name}.json"
+        f.write_text(json.dumps({"name": name, "about": "x", **({} if "inputs" in more else {"input": "x"}), "steps": list(steps), **more}))
+        self.run_("check", f)
+        return f
+
+    def answers(self, *a):
+        (self.d / "queue.json").write_text(json.dumps(a))
+
+    def calls(self):
+        f = self.d / "calls.jsonl"
+        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+    def state(self):
+        try:
+            return json.loads((self.home / "state.json").read_text())
+        except FileNotFoundError:
+            return {"stopped": False, "until": 0, "maxParallel": 1, "jobs": [], "cards": [], "feed": [], "timetable": []}  # the service has not written it yet
+
+    def until(self, test, seconds=25):
+        end = time.time() + seconds
+        while not (found := test(s := self.state())):
+            self.assertLess(time.time(), end, f"it did not come to this: {json.dumps(s)[:3000]}")
+            time.sleep(0.05)
+        return found
+
+    def job(self, id, *status):
+        return self.until(lambda s: next((j for j in s["jobs"] if j["id"] == id and j["status"] in status), None))
+
+    def card(self, id):
+        return self.until(lambda s: next((c for c in s["cards"] if c["job"] == id), None))
+
+    # -- what is shown
+
+    def test_a_job_from_its_start_to_its_end(self):
+        f = self.file("p", ONLY, TEST, ASK)
+        self.answers({"say": "[x] one\n[>] two"}, {**GOOD, "brief": "**New**\n- it is good"})
+        id = self.run_("start", "--file", f, "make it good")  # taken while the service is down
+        self.serve()
+        card = self.card(id)
+        s = self.state()
+        self.assertEqual(s["interface"], 1)
+        self.assertEqual(set(s), fields("## The state"))
+        self.assertEqual(set(card), fields("### A card"))
+        self.assertEqual((card["kind"], card["ask"], card["try"], [o["choice"] for o in card["options"]]), ("ok", "Fine?", True, ["yes", "no", "cancel"]))
+        self.assertIn("it is good", card["brief"])
+        j = self.job(id, "waiting")
+        self.assertEqual(set(j), fields("### A job"))
+        self.assertEqual((j["title"], j["at"], j["states"], j["tries"], j["line"]), ("make it good", 2, ["done", "done", "wait"], {"test": 1}, [0, 1, 2]))
+        self.assertEqual((j["loop"]["from"], j["loop"]["to"], j["loop"]["times"]), (1, 0, 1))
+        self.assertEqual([r["outcome"] for r in j["results"]], ["done", "failed", "done", "done"])
+        self.assertTrue(all(set(n) - {"back", "pipeline", "agent"} | {"back", "pipeline", "agent"} == fields("### Nodes") for n in j["graph"]))
+        self.assertTrue(all(set(e) == fields("### The feed") for e in s["feed"]))
+        self.assertIn("exit code 1\nlooked", self.calls()[1]["prompt"])
+        self.assertIn("already answered", self.run_("answer", id, card["id"] + 1, "yes", code=1))
+        self.assertIn("Not an answer", self.run_("answer", id, card["id"], "maybe", code=1))
+        self.run_("answer", id, card["id"], "yes")
+        j = self.job(id, "done")
+        self.assertEqual((j["at"], j["passed"], self.state()["cards"]), (3, {"build": "", "test": "", "ok": ""}, []))
+        n = json.loads(self.run_("numbers", "--file", f, "--json"))
+        self.assertEqual((set(n), {k for x in n["steps"] for k in x}), (fields("## Numbers"), self.of_a_step()))
+        self.assertEqual((n["jobs"], [x["back"] for x in n["steps"]]), (1, [0, 1, 0]))
+        past = json.loads(self.run_("past", "shop", 5))
+        self.assertEqual((set(past), [x["id"] for x in past["jobs"]], past["more"], set(past["jobs"][0])), ({"jobs", "more"}, [id], False, fields("### A job")))
+
+    @staticmethod
+    def of_a_step():
+        return {n for r in TEXT[TEXT.index("| Field of a step |"):].split("\n\n")[0].splitlines()[2:] for n in re.findall(r"`(\w+)`", r.split("|")[1])}
+
+    def test_what_can_be_asked_without_the_service(self):
+        self.file("p", ONLY)
+        (self.repo / ".pipeflows/bad.json").write_text("{")
+        bad, p = json.loads(self.run_("list"))
+        self.assertEqual(set(bad), {"project", "repo", "file", "name", "error"})
+        self.assertEqual(set(p), fields("## Pipelines") | {"about", "input", "steps"})
+        self.assertEqual((p["project"], p["repo"], p["inputs"]), ("shop", str(self.repo), {"input": "x"}))
+        (self.repo / "new.txt").write_text("x")
+        self.assertEqual(json.loads(self.run_("unseen", "--file", p["file"])), {"base": "origin/main", "branch": "main", "commits": 0, "files": 1})
+        self.assertIsNone(json.loads(self.run_("numbers", "--file", p["file"], "--json"))["usd"])
+
+    def test_what_is_wrong_is_refused(self):
+        f = self.file("p", ONLY)
+        for args, code in ((["start", "--file", f], 1), (["start", "--file", f, "--set", "nope=1"], 1), (["start", "--file", f, "--from", "nope", "x"], 1), (["cancel", "nope"], 1), (["answer", "nope", "1", "yes"], 1),
+                           (["timer", "nope", "on"], 1), (["parallel", "10"], 2), (["nope"], 2), (["hook", "x", "--repo", self.d], 1), (["check", self.d / "nope.json"], 1)):
+            self.assertTrue(self.run_(*args, code=code).strip(), args)
+
+    def test_the_format(self):
+        """format/, through the command."""
+        def check(folder, name, content):
+            folder.mkdir()
+            shutil.copy(HERE.parent / "format/valid/part.json", folder)
+            (folder / name).write_text(json.dumps(content))
+            return subprocess.run([self.home / "pipeflows", "check", folder / name], env=self.env, capture_output=True, text=True).returncode
+        shutil.copytree(HERE.parent / "format/valid", self.d / "valid")
+        for f in (self.d / "valid").glob("*.json"):
+            self.run_("check", f)
+        refused = [(why, name, p) for name, all_ in json.loads((HERE.parent / "format/refused.json").read_text()).items() for why, p in all_.items()]
+        with ThreadPoolExecutor(4) as pool:
+            codes = list(pool.map(lambda x: check(self.d / f"refused-{x[0]}", *x[1][1:]), enumerate(refused)))
+        self.assertEqual([why for (why, *_), code in zip(refused, codes) if code != 1], [])
+
+    # -- what happens
+
+    def test_ways_and_calls(self):
+        self.file("part", {**HOOK, "run": "[ \"$IN_N\" = \"exit code 0\ngood\" ]"}, inputs={"n": "x"})
+        f = self.file("p", {"id": "sort", "title": "Sort", "kind": "route", "needs": ["input"], "to": {"long": "make", "short": "end"}, "run": "echo looks; echo $IN_INPUT"},
+                      {"id": "make", "title": "Make", "kind": "check", "needs": ["input"], "gives": "made", "run": "if [ -e made ]; then echo good; else touch made; echo bad; fi"},
+                      {"id": "part", "title": "Part", "kind": "pipeline", "pipeline": "part", "with": {"n": "made"}, "gives": "parted", "back": {"to": "make", "max": 2}},
+                      {"id": "fails", "title": "Fails", "kind": "check", "needs": ["input"], "gives": "no", "run": "exit 3", "else": "last"},
+                      {"id": "never", "title": "Never", "kind": "check", "needs": ["input"], "gives": "never", "run": "true", "next": "end"},
+                      {"id": "last", "title": "Last", "kind": "check", "needs": ["no"], "gives": "end-of-it", "run": "echo \"$IN_NO\" | grep -q '^exit code 3$'"})
+        self.serve()
+        a, b = self.run_("start", "--file", f, "long"), self.run_("start", "--file", f, "--set", "input=short")
+        j = self.job(a, "done")
+        self.assertEqual(j["passed"], {"sort": "long", "make": "", "part": "", "fails": "else", "last": ""})
+        self.assertEqual((j["states"], j["tries"]), (["done", "done", "done", "failed", "", "done"], {"part": 1}))
+        child = next(x for x in self.state()["jobs"] if x["id"] == j["children"]["part"])
+        self.assertEqual((child["parent"], child["pipeline"], child["status"]), (a, "part", "done"))
+        self.assertEqual(self.job(b, "done")["passed"], {"sort": "short"})
+
+    def test_hooks(self):
+        self.file("part", HOOK, inputs={"n": "x"}, hook="made")
+        self.file("other", HOOK, inputs={"n": "x", "more": "y"}, hook="made")
+        f = self.file("p", {**HOOK, "needs": ["input"], "run": "echo 5"}, on=[{"when": "done", "hook": "made", "with": {"n": "input"}}, {"when": "ended", "title": "Tell", "needs": ["input"], "run": "echo \"$EVENT_TEXT $IN_INPUT\" > told.txt"}])
+        self.serve()
+        self.job(self.run_("start", "--file", f, "seven"), "done")
+        j = self.until(lambda s: next((j for j in s["jobs"] if j["pipeline"] == "part" and j["status"] == "done"), None))
+        self.assertEqual(j["title"], "seven")
+        self.assertTrue(any("did not start other" in e["text"] and e["level"] == "back" for e in self.state()["feed"]))
+        self.until(lambda s: (self.repo / "told.txt").exists())
+        self.assertEqual((self.repo / "told.txt").read_text(), "done seven\n")
+        self.run_("hook", "part", "--set", "n=8", "--title", "Eight")  # its own name
+        self.until(lambda s: any(j["title"] == "Eight" and j["status"] == "done" for j in s["jobs"]))
+
+    def test_timers(self):
+        f = self.file("part", {**HOOK, "run": "echo \"$IN_N\"; exit 1", "else": "end"}, inputs={"n": "x"})
+        self.serve()
+        (self.home / "open.json").write_text("[]")
+        self.run_("timer-save", "--file", f, "on", '{"every": "5m", "hook": "part", "with": {"n": "tick"}}')
+        t = self.until(lambda s: next((t for t in s["timetable"] if t["on"]), None))
+        self.assertEqual(set(t), fields("### The timetable") - {"at", "days"})
+        time.sleep(2.5)
+        self.assertEqual(self.state()["jobs"], [], "the project is closed")
+        (self.home / "open.json").write_text(json.dumps([str(self.repo)]))
+        self.until(lambda s: [j for j in s["jobs"] if j["pipeline"] == "part" and j["status"] == "done"])
+        self.run_("timer-save", "--file", f, "--instead", t["id"], "off", '{"at": "09:00", "hook": "part", "with": {"n": "x"}}')
+        new = self.until(lambda s: next((t for t in s["timetable"] if t.get("at") == "09:00"), None))
+        self.assertEqual((new["on"], new["next"]), (False, None))
+        self.assertIn("no such timer", self.run_("timer", t["id"], "on", code=1))
+        self.run_("timer", new["key"], "on")
+        self.until(lambda s: any(t["on"] and t["next"] for t in s["timetable"]))
+        self.run_("timer-delete", new["id"])
+        self.until(lambda s: not s["timetable"])
+        (self.repo / ".pipeflows/timers.json").write_text("{}")
+        self.assertEqual(set(self.until(lambda s: s["timetable"])[0]), {"project", "repo", "key", "error", "on", "last", "next"})
+
+    def test_an_agent_asks_and_may_not_answer_itself(self):
+        f = self.file("p", ONLY, REVIEW)
+        self.answers({"outcome": "ask", "summary": "Red or blue?", "text": "Which color?"}, {}, {"cmd": ["done", "x"]}, {})
+        self.serve()
+        id = self.run_("start", "--file", f, "x")
+        card = self.card(id)
+        self.assertEqual((card["kind"], card["ask"], card["options"][0]["choice"], card["options"][0]["note"]), ("question", "Red or blue?", "reply", True))
+        self.assertIn("Only the user", self.run_("answer", id, card["id"], "reply", "red", code=1, HC_TERMINAL_ID=self.calls()[0]["term"]))
+        self.run_("answer", id, card["id"], "reply", "red, please")
+        self.until(lambda s: len(self.calls()) > 1)
+        self.assertIn("red, please", self.calls()[1]["prompt"])
+        self.assertEqual(self.calls()[1]["session"], self.calls()[0]["session"])
+        self.assertIn("This step is over", self.run_("hand-in", id, 1, "done", "late", code=1, text="x"))
+
+    def test_the_service_starts_again_while_an_agent_works(self):
+        f = self.file("p", ONLY)
+        self.answers({"sleep": 2.5})
+        self.serve()
+        id = self.run_("start", "--file", f, "x")
+        self.until(lambda s: self.calls())
+        self.leave()
+        self.serve()
+        self.job(id, "done")
+        self.assertEqual(len(self.calls()), 1)
+        r = subprocess.run([self.home / "pipeflows", "serve"], env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(r.returncode, 1, "a second service in the same folder")
+
+    def test_stop_continue_and_cancel(self):
+        f = self.file("p", {**HOOK, "needs": ["input"], "run": "echo begins; sleep 60"})
+        self.serve()
+        a, b = self.run_("start", "--file", f, "a"), self.run_("start", "--file", f, "b")
+        self.job(a, "working")
+        self.job(b, "queued")
+        self.run_("parallel", 2)
+        self.job(b, "working")
+        self.assertEqual(self.state()["maxParallel"], 2)
+        self.run_("stop")
+        self.assertEqual((self.job(a, "stopped")["states"], self.job(b, "stopped")["states"], self.state()["stopped"]), (["next"], ["next"], True))
+        self.run_("continue")
+        self.job(a, "working")
+        self.run_("cancel", a)
+        self.assertEqual(self.job(a, "cancelled")["states"], ["cancelled"])
+        self.assertTrue(self.run_("log", b))
+        self.run_("cancel", b)
+        self.job(b, "cancelled")
+
+
+    # -- agents
+
+    def begin(self, *steps, answers=(), text="make it good", args=(), **more):
+        """Starts the service and a job of a pipeline with these steps."""
+        self.answers(*answers)
+        f = self.file("p", *steps, **more)
+        if not self.service:
+            self.serve()
+        return self.run_("start", "--file", f, *args, text)
+
+    def pick(self, id, choice, note="", kind=None):
+        """Answers the card of a job, and waits until it is gone."""
+        c = self.card(id)
+        if kind:
+            self.assertEqual(c["kind"], kind)
+        self.run_("answer", id, c["id"], choice, *([note] if note else []))
+        self.until(lambda s: not any((x["job"], x["id"]) == (id, c["id"]) for x in s["cards"]))
+        return c
+
+    def hand_in(self, call, text, *more):
+        """In place of an agent that has agreed with the user in its tab."""
+        job = re.search(r"hand-in (\S+) (\d+)", self.calls()[call]["prompt"])
+        return self.run_("hand-in", job[1], job[2], "done", "agreed", *more, text=text)
+
+    def called(self, n):
+        self.until(lambda s: len(self.calls()) >= n)
+        return self.calls()
+
+    def tabs(self):
+        """The tabs with a live agent in them."""
+        out = []
+        for t in sorted((self.d / "terms").glob("*")):
+            r = json.loads(subprocess.run([self.d / "hc", "get", t.name], env=self.env, capture_output=True, text=True).stdout)
+            out += [t.name] if r["pid"] != 1 else []
+        return out
+
+    def test_a_talk_and_a_no(self):
+        id = self.begin(SPEC, OK, BUILD, answers=[TALK, TALK, {**GOOD, "text": "BUILT"}])
+        self.assertEqual(self.card(id)["kind"], "talk")
+        self.until(lambda s: s["cards"][0]["terminal"] == "t1")
+        self.called(1)
+        self.hand_in(0, "SPEC ONE")
+        self.until(lambda s: s["cards"] and s["cards"][0]["kind"] == "ok")
+        self.assertIn("SPEC ONE", self.pick(id, "no", "too big")["why"])
+        first, second = self.called(2)
+        self.assertIn("too big", second["prompt"])
+        self.assertEqual((first["session"], first["term"], second["same"]), (second["session"], second["term"], True), "in the same conversation")
+        self.hand_in(1, "SPEC TWO")
+        self.until(lambda s: s["cards"] and s["cards"][0]["kind"] == "ok")
+        self.pick(id, "yes")
+        j = self.job(id, "done")
+        self.assertIn("SPEC TWO", self.calls()[2]["prompt"])
+        self.assertEqual((self.repo / "a.txt").read_text(), "bad\n", "the folder of the user is not touched")
+        self.until(lambda s: not self.tabs())
+        self.assertEqual(j["terms"], [None] * 3)
+        for call, step in ((0, "spec"), (2, "build")):
+            labels = json.loads((self.d / "terms" / self.calls()[call]["term"] / "meta").read_text())["labels"]
+            self.assertEqual(labels, [f"herdr.space={j['space']}", f"herdr.tab={j['space']}-{step}"])
+        self.assertTrue(Path(self.calls()[2]["cwd"]).exists(), "a commit that is on no branch is kept")
+
+    def test_after_the_last_round_the_user_decides(self):
+        id = self.begin(ONLY, TEST, answers=[{}, {}, GOOD])
+        c = self.pick(id, "again", "write good", kind="stuck")
+        self.assertIn("looked", c["why"])
+        self.job(id, "done")
+        self.assertIn("write good", self.calls()[2]["prompt"])
+        id = self.begin(ONLY, TEST, answers=[{}, {}])
+        self.card(id)
+        subprocess.run("echo good > a.txt", shell=True, cwd=self.calls()[4]["cwd"])
+        self.pick(id, "again", kind="stuck")
+        self.job(id, "done")
+        self.assertEqual(len(self.calls()), 5, "the check alone is repeated")
+
+    def test_a_question_can_be_answered_in_the_tab(self):
+        id = self.begin(ONLY, answers=[{"outcome": "ask", "summary": "Which one?"}])
+        old = self.card(id)
+        self.assertEqual(old["kind"], "question")
+        self.hand_in(0, "B it is")
+        self.job(id, "done")
+        self.assertIn("already answered", self.run_("answer", id, old["id"], "reply", "late", code=1))
+
+    def test_an_agent_that_forgets_the_result(self):
+        self.settings(quietSeconds=2)
+        id = self.begin(ONLY, answers=[{"forget": 1}, {"forget": 1}])
+        c = self.card(id)
+        self.assertEqual((c["kind"], len(self.calls()), self.calls()[1]["same"]), ("tab", 2, True), "one reminder, then the user")
+        self.hand_in(1, "late")
+        self.job(id, "done")
+
+    def test_an_agent_that_needs_the_user_in_its_tab(self):
+        id = self.begin(ONLY, answers=[{"blocked": "trust this folder", "sleep": 3}])
+        c = self.card(id)
+        self.assertEqual((c["kind"], "trust this folder" in c["ask"], c["terminal"]), ("tab", True, "t1"))
+        j = self.job(id, "done")
+        self.assertEqual(self.state()["cards"], [], "it went away by itself")
+        n = json.loads(self.run_("numbers", "--file", j["file"], "--job", id, "--json"))
+        self.assertGreater(n["steps"][0]["waited"], 0.5, "that time is not work")
+        self.assertLess(n["steps"][0]["seconds"], 3)
+
+    def test_an_agent_that_is_silent_for_long(self):
+        self.settings(silentMinutes=0.03)
+        id = self.begin(ONLY, answers=[{"sleep": 5}])
+        self.assertIn("go", [o["choice"] for o in self.pick(id, "go", kind="late")["options"]])
+        self.job(id, "done")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_crash_is_tried_twice(self):
+        id = self.begin(ONLY, answers=[{"crash": 1}, {"crash": 1}, {}])
+        self.pick(id, "again", kind="stuck")
+        self.job(id, "done")
+        a, b, c = self.calls()
+        self.assertEqual((a["same"], b["same"], c["same"], {x["session"] for x in (a, b, c)}), (False, True, True, {a["session"]}), "it goes on in its own conversation")
+
+    def test_a_command_that_takes_too_long(self):
+        self.settings(stepMinutes=0.02)
+        id = self.begin({**HOOK, "needs": ["input"], "run": "echo begins; sleep 50"}, answers=[])
+        self.assertEqual(self.card(id)["kind"], "stuck")
+        self.assertEqual([r["outcome"] for r in self.job(id, "waiting")["results"]], ["error", "error"])
+
+    def test_the_limit_is_not_a_failure(self):
+        self.settings(limitMinutes=0.05)
+        id = self.begin(ONLY, answers=[{"limit": 1}, {}])
+        self.assertGreater(self.until(lambda s: s["until"]), time.time() - 1)
+        self.assertEqual(self.job(id, "queued", "working", "done")["tries"], {})
+        self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["limit", "done"])
+        self.assertTrue(self.calls()[1]["same"])
+
+    def test_who_does_a_step(self):
+        """The agent of the pipeline, that of a step, another program, and the MCP servers."""
+        other = str(self.d / "other-agent")
+        id = self.begin({**ONLY, "agent": "claude --model sonnet"}, {**REVIEW, "agent": other}, agent("last", ["build-out"]), agent="claude --model opus", answers=[{}, {}, {}])
+        self.job(id, "done")
+        a, b, c = self.calls()
+        self.assertEqual([x["argv"][x["argv"].index("--model") + 1] for x in (a, c)], ["sonnet", "opus"])
+        self.assertEqual((b["argv"], "do review" in b["prompt"]), ([], True), "another program gets its work typed in")
+        self.assertNotIn("--strict-mcp-config", a["argv"])
+        self.answers({}, {})
+        self.file("q", ONLY)
+        f = self.file("r", ONLY, {"id": "q", "title": "Q", "kind": "pipeline", "pipeline": "q", "with": {"input": "build-out"}, "gives": "q-out"}, mcp=False)
+        self.job(self.run_("start", "--file", f, "x"), "done")
+        self.assertEqual(["--strict-mcp-config" in x["argv"] for x in self.calls()[3:]], [True, True], "also in the pipeline that it calls")
+
+    def test_a_route_that_an_agent_decides(self):
+        route = {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "to": {"a bug": "x", "no": "end"}, "do": "choose"}
+        id = self.begin(route, {**HOOK, "id": "x", "needs": ["input"]}, answers=[{}])
+        self.until(lambda s: (self.d / "refused.txt").exists())
+        self.assertIn("a bug", (self.d / "refused.txt").read_text())
+        self.hand_in(0, "because", "--case", "a bug")
+        self.assertEqual(self.job(id, "done")["passed"], {"r": "a bug", "x": ""})
+
+    def test_the_service_dies_and_the_result_comes_meanwhile(self):
+        id = self.begin(ONLY, answers=[{"sleep": 1}])
+        self.called(1)
+        self.until(lambda s: s["jobs"][0]["terms"][0])
+        self.service.kill()
+        self.service.wait()
+        self.service = None
+        time.sleep(2)
+        self.serve()
+        self.job(id, "done")
+        self.assertEqual((len(self.calls()), len(list((self.d / "terms").glob("*")))), (1, 1))
+
+    def test_herdr_is_away_for_a_moment(self):
+        (self.d / "lost").write_text(str(time.time() + 3))
+        id = self.begin(ONLY, answers=[{"sleep": 15}])
+        self.called(1)
+        (self.d / "lost").write_text(str(time.time() + 13))
+        self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["done"])
+
+    def test_a_start_in_the_middle(self):
+        id = self.begin(SPEC, OK, BUILD, TEST, answers=[GOOD], args=["--from", "build"])
+        j = self.job(id, "done")
+        self.assertEqual((j["from"], j["states"]), (2, ["skipped", "skipped", "done", "done"]))
+        self.assertIn("make it good", self.calls()[0]["prompt"])
+
+    def test_the_words_of_a_card(self):
+        ok = {**OK, "needs": ["build-out", "review-out"], "back": {"to": "build", "max": 2}, "try": "cat a.txt"}
+        id = self.begin(ONLY, REVIEW, ok, answers=[{"brief": "- old", "about": "The LED should be on."}, {"outcome": "failed", "text": "long", "summary": "The LED blinks"}, {**GOOD, "brief": "- new"}, {"brief": "- look at it"}])
+        c = self.card(id)
+        for words in ("The LED should be on.", "- new", "- look at it", "The LED blinks"):
+            self.assertIn(words, c["brief"])
+        self.assertNotIn("- old", c["brief"])
+        j = self.job(id, "waiting")
+        self.assertEqual((j["loop"]["why"], j["loop"]["text"], bool(j["files"])), ("The LED blinks", "long", True))
+        tab = self.run_("try", id)
+        self.until(lambda s: "good" in (self.d / "terms" / tab / "screen").read_text())
+
+    # -- the copy of the project
+
+    SEE = {"id": "see", "title": "See", "kind": "check", "needs": ["input"], "gives": "seen", "run": "cat .env app/one/.env deps && git status --short", "else": "end"}
+
+    def out(self, id):
+        """What the steps of a job printed."""
+        return "".join(f.read_text() for f in sorted((self.home / "logs" / id).glob("*")))
+
+    def test_setup(self):
+        subprocess.run(["bash", "-c", "printf '.env*\\ndeps\\n' > .gitignore; git add .gitignore; git commit -qm x; git push -q origin main; echo KEY=1 > .env; mkdir -p app/one; echo KEY=2 > app/one/.env; echo x > note"], cwd=self.repo, check=True, env=self.env)
+        setup = {"copy": [".env", "app/*/.env"], "run": "test -f .env && echo ran >> deps"}
+        self.file("q", self.SEE, setup=setup)
+        id = self.begin(self.SEE, {"id": "q", "title": "Q", "kind": "pipeline", "pipeline": "q", "with": {"input": "input"}, "gives": "more"}, setup=setup)
+        j = self.job(id, "done")
+        self.assertEqual((self.out(id), self.out(j["children"]["q"])), ("KEY=1\nKEY=2\nran\n",) * 2)
+        for name, setup, words in (("a", {"copy": ["none"]}, "none"), ("b", {"copy": ["note"]}, "git does not ignore note"), ("c", {"run": "echo no network; exit 4"}, "exit code 4\nno network")):
+            id = self.run_("start", "--file", self.file(name, self.SEE, setup=setup), "x")
+            c = self.card(id)
+            self.assertEqual((c["kind"], words in c["why"]), ("stuck", True), c["why"])
+
+    def test_the_copy_of_a_job(self):
+        run = "pwd > \"$FAKE/$IN_INPUT\"; touch \"$TMPDIR/big\"; echo \"$TMPDIR\" > \"$FAKE/tmp-$IN_INPUT\"; until [ $(ls \"$FAKE\"/side-* | wc -l) -ge 2 ]; do sleep 0.05; done; git checkout -q -b \"$IN_INPUT\"; echo \"$IN_INPUT\" > a.txt; git commit -qam x"
+        f = self.file("p", {**HOOK, "needs": ["input"], "run": run})
+        self.settings(maxParallel=2)
+        self.serve()
+        for id in [self.run_("start", "--file", f, f"side-{i}") for i in (1, 2)]:
+            self.job(id, "done")
+        git = lambda *a: subprocess.run(["git", *a], cwd=self.repo, capture_output=True, text=True).stdout
+        self.assertEqual((git("show", "side-1:a.txt", "side-2:a.txt"), git("branch", "--show-current"), git("worktree", "list").count("\n")), ("side-1\nside-2\n", "main\n", 1), "the branches stay, the copies go")
+        for i in ("side-1", "tmp-side-1"):
+            self.assertFalse(Path((self.d / i).read_text().strip()).exists())
+        text = "$(touch hacked) `x` 'q' \"a\"\nline"
+        id = self.run_("start", "--file", self.file("q", {**HOOK, "needs": ["input"], "run": "printf %s \"$IN_INPUT\"; ls"}), text)
+        self.job(id, "done")
+        self.assertEqual(self.out(id), text + "a.txt\n", "nothing of it is run")
+
+    def test_unseen(self):
+        f = self.file("p", ONLY)
+        def see(command):
+            subprocess.run(["bash", "-c", command], cwd=self.repo, check=True, capture_output=True, env=self.env)
+            u = json.loads(self.run_("unseen", "--file", f))
+            return u["base"], u["branch"], u["commits"], u["files"]
+        self.assertEqual(see("true"), ("origin/main", "main", 0, 0))
+        self.assertEqual(see("git commit -q --allow-empty -m a; git checkout -q -b mine; git commit -q --allow-empty -m b; echo new > a.txt; echo x > n"), ("origin/main", "mine", 2, 2))
+        self.assertEqual(see("git push -q origin mine:main")[2:], (0, 2))
+        self.assertEqual(see("git remote remove origin"), (None, "mine", 0, 2))
+
+    # -- pipelines that call others
+
+    CALL = {"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "sub", "with": {"n": "input"}, "gives": "subbed"}
+    N = {"inputs": {"n": "x"}}
+    LAST = agent("last", ["subbed"])
+    YES = {"id": "yes", "title": "Yes?", "kind": "human", "needs": ["n"], "gives": "yes-out", "ask": "Fine?"}
+
+    def test_a_no_and_a_cancel_in_a_called_pipeline(self):
+        self.file("sub", self.YES, **self.N)
+        self.serve()
+        for more, choice in (({"else": "last"}, "no"), ({"else": "last"}, "cancel"), ({}, "cancel")):
+            with self.subTest(more=more, choice=choice):
+                id = self.begin({**self.CALL, **more, "next": "last"}, self.LAST, answers=[{}])
+                j = self.job(id, "waiting")
+                c = self.card(j["child"])
+                self.assertEqual(c["root"], id)
+                self.pick(j["child"], choice, "not now")
+                if not more:
+                    self.assertEqual([o["choice"] for o in self.pick(id, "on")["options"]], ["on", "again", "cancel"])
+                self.assertEqual(self.job(id, "done")["passed"]["last"], "")
+                self.assertIn("not now", self.calls()[-1]["prompt"])
+
+    def test_a_cancelled_job_takes_all_with_it(self):
+        self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
+        id = self.begin({**self.CALL, "else": "last", "next": "last"}, self.LAST, answers=[{"sleep": 30}])
+        cwd = self.called(1)[0]["cwd"]
+        child = self.until(lambda s: next((j["child"] for j in s["jobs"] if j["child"]), None))
+        self.run_("cancel", id)
+        self.job(id, "cancelled")
+        self.job(child, "cancelled")
+        self.until(lambda s: not self.tabs() and not Path(cwd).exists())
+        self.assertEqual(len(self.calls()), 1)
+
+    PROVE = {"id": "prove", "title": "Prove", "kind": "pipeline", "pipeline": "sub", "with": {"n": "build-out"}, "gives": "report", "back": {"to": "build", "max": 1}}
+
+    def test_a_no_sends_the_caller_back(self):
+        self.file("sub", self.YES, **self.N)
+        id = self.begin(ONLY, self.PROVE, answers=[{}, {}])
+        self.pick(self.job(id, "waiting")["child"], "no", "too dark")
+        self.assertIn("too dark", self.called(2)[1]["prompt"])
+        j = self.until(lambda s: next((j for j in s["jobs"] if j["id"] == id and j["child"] and j["status"] == "waiting"), None))
+        self.pick(j["child"], "cancel")
+        self.assertEqual(self.card(id)["options"][0]["choice"], "on", "a cancel does not send it back")
+
+    def test_a_failure_in_a_called_pipeline(self):
+        fails = {**HOOK, "run": "echo looked; grep -q good a.txt"}
+        self.file("sub", fails, **self.N)
+        id = self.begin(ONLY, self.PROVE, answers=[{}, {}, GOOD])
+        self.pick(id, "again", kind="stuck")
+        j = self.job(id, "done")
+        self.assertEqual((len(self.calls()), j["passed"], len([x for x in self.state()["jobs"] if x["parent"] == id])), (3, {"build": "", "prove": ""}, 4))
+        self.assertIn("looked", self.calls()[1]["prompt"])
+        id = self.begin(ONLY, {k: v for k, v in self.PROVE.items() if k != "back"}, answers=[{}])
+        self.assertEqual(self.card(self.job(id, "waiting")["child"])["kind"], "stuck", "without a way back it is a card there")
+
+    def test_a_restart_inside_a_called_pipeline(self):
+        self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
+        id = self.begin(self.CALL, self.LAST, answers=[{"sleep": 2, "text": "FROM BELOW"}, {}])
+        self.called(1)
+        self.leave()
+        self.serve()
+        self.job(id, "done")
+        self.assertEqual((len(self.calls()), "FROM BELOW" in self.calls()[1]["prompt"], len({c["cwd"] for c in self.calls()})), (2, True, 1))
+
+    def test_a_way_that_is_not_decided(self):
+        route = {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "to": {"1": "a", "2": "b"}, "run": "until [ -e \"$FAKE/go\" ]; do sleep 0.05; done; echo 2"}
+        step = lambda id, **kw: {**HOOK, "id": id, "title": id.upper(), "needs": ["input"], "gives": id + "-out", **kw}
+        id = self.begin(route, step("a", next="c"), step("b", next="c"), step("c"))
+        self.assertEqual(self.job(id, "working")["line"], [0, "A / B", 3])
+        (self.d / "go").touch()
+        self.assertEqual(self.job(id, "done")["line"], [0, 2, 3])
+
+    def test_going_back_takes_the_later_results_away(self):
+        route = {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "to": {"1": "x", "2": "j"}, "run": "[ ! -e mark ] || { echo 2; exit; }; touch mark; echo 1"}
+        id = self.begin(route, {**HOOK, "id": "x", "needs": ["input"], "gives": "old", "run": "echo old", "next": "j"},
+                        {**HOOK, "id": "j", "needs": ["old"], "gives": "new", "run": "[ -z \"$IN_OLD\" ]", "back": {"to": "r", "max": 1}})
+        self.assertEqual(self.job(id, "done", "waiting")["passed"], {"r": "2", "j": ""})
+
+    # -- one at a time
+
+    HOLD = 'while [ ! -e "$FAKE/go" ]; do sleep 0.05; done'
+
+    def line_up(self, run, n, **more):
+        self.settings(maxParallel=3)
+        self.file("sub", {**HOOK, "run": run}, single=True, on=[{"when": "ended", "title": "Down", "run": "sleep 0.3; echo down >> \"$FAKE/log\""}], **self.N)
+        f = self.file("p", self.CALL)
+        self.serve()
+        return [self.run_("start", "--file", f, f"job {i}") for i in range(n)]
+
+    def subs(self, *status):
+        return [j for j in self.state()["jobs"] if j["parent"] and j["status"] in status]
+
+    def test_single_lets_the_next_one_in_after_the_last_commands(self):
+        ids = self.line_up('echo in >> "$FAKE/log"; sleep 0.2; echo out >> "$FAKE/log"', 3)
+        for id in ids:
+            self.job(id, "done")
+        self.until(lambda s: (self.d / "log").read_text().count("down") == 3)
+        self.assertEqual((self.d / "log").read_text().split(), ["in", "out", "down"] * 3)
+
+    def test_the_line_of_a_single_pipeline(self):
+        self.line_up(self.HOLD, 3)
+        self.until(lambda s: (len(self.subs("working")), len(self.subs("queued"))) == (1, 2))
+        self.leave()
+        self.serve()
+        self.run_("cancel", self.subs("queued")[0]["parent"])
+        self.until(lambda s: (len(self.subs("working")), len(self.subs("queued")), len(self.subs("cancelled"))) == (1, 1, 1))
+        time.sleep(1.5)
+        self.assertEqual(len(self.subs("working")), 1, "also after a restart")
+        (self.d / "go").touch()
+        self.until(lambda s: len(self.subs("done")) == 2 and (self.d / "log").read_text() == "down\n" * 2)  # none by the one that was never in
+
+    def test_single_keeps_its_place_while_it_waits_for_the_user(self):
+        f = self.file("p", {**self.YES, "needs": ["input"]}, single=True)
+        self.serve()
+        a, b = self.run_("start", "--file", f, "a"), self.run_("start", "--file", f, "b")
+        self.card(a)
+        self.job(b, "queued")
+        time.sleep(1.5)
+        self.assertEqual(self.job(b, "queued")["states"], ["next"])
+        self.pick(a, "yes")
+        self.card(b)
+
+    # -- beside the work, hooks and timers
+
+    def test_commands_beside_the_work(self):
+        self.file("sub", self.YES, **self.N)
+        say = lambda when, **kw: {"when": when, "title": when, "needs": ["input"], "run": 'echo "$EVENT_PIPELINE:$IN_INPUT:$EVENT_TEXT" >> "$FAKE/' + when + '"', **kw}
+        id = self.begin(self.CALL, self.LAST, on=[*map(say, ("started", "waiting", "done", "ended")), {"when": "waiting", "title": "Bad", "run": "echo oh no; false"}, {"when": "done", "hook": "sub", "with": {"n": "input"}}], text="hi")
+        self.until(lambda s: any("oh no" in e["text"] and e["level"] == "back" for e in s["feed"]))
+        self.assertEqual(self.job(id, "waiting")["status"], "waiting", "a failure there holds nothing up")
+        self.run_("cancel", id)
+        self.job(id, "cancelled")
+        self.until(lambda s: (self.d / "ended").exists())
+        self.assertEqual([(self.d / w).read_text() if (self.d / w).exists() else "" for w in ("started", "waiting", "done", "ended")], ["p:hi:Sub\n", "p:hi:Fine?\n", "", "p:hi:cancelled\n"])
+        ask = self.begin({**self.YES, "needs": ["input"]}, on=[say("done"), say("back")])
+        self.pick(ask, "no")
+        self.job(ask, "done")
+        time.sleep(1.5)
+        self.assertEqual(((self.d / "done").exists(), [j["pipeline"] for j in self.state()["jobs"] if not j["parent"]]), (False, ["p", "p"]), "a no at the end is not done, and no hook was pulled")
+
+    def test_two_pipelines_go_round_by_hooks(self):
+        step = {**HOOK, "needs": ["input"], "run": "echo $(($(echo \"$IN_INPUT\" | tail -1) + 1))"}
+        self.file("build", step, hook="found", on=[{"when": "done", "hook": "measured", "with": {"input": "seen"}}])
+        self.file("find", step, hook="measured", on=[{"when": "done", "hook": "found", "with": {"input": "seen"}}])
+        self.serve()
+        self.run_("hook", "found", "--set", "input=1")
+        self.until(lambda s: len(s["jobs"]) >= 4)
+        self.assertEqual([j["pipeline"] for j in self.state()["jobs"]][-4:], ["find", "build", "find", "build"])
+        self.run_("stop")
+
+    def test_a_hook_from_another_worktree(self):
+        self.file("docs", {**HOOK, "needs": ["input"], "run": "printf %s \"$IN_INPUT\" > \"$FAKE/got\""})
+        subprocess.run(["git", "worktree", "add", "-q", "--detach", self.d / "tree"], cwd=self.repo, check=True)
+        self.serve()
+        self.run_("hook", "docs", "--repo", self.d / "tree", "--set", "input=a=b", GIT_DIR="/nowhere")
+        self.until(lambda s: (self.d / "got").exists() and (self.d / "got").read_text() == "a=b")
+
+    def timer(self, what="on", **timer):
+        self.run_("timer-save", "--file", self.repo / ".pipeflows/timers.json", what, json.dumps(timer))
+
+    def test_a_look_that_finds_nothing_leaves_nothing(self):
+        self.file("found", {**HOOK, "needs": ["input"]})
+        self.file("look", {**HOOK, "needs": ["input"], "run": 'touch "$FAKE/looked"; [ ! -e "$FAKE/new" ] || pipeflows hook found --set input=7 --title Seven'})
+        self.file("fails", {**HOOK, "needs": ["input"], "run": "false"})
+        # `pipeflows` on the PATH of a command is that of the engine; here it is this one.
+        self.env["PATH"] = f"{self.home}:{self.env['PATH']}"
+        self.serve()
+        self.timer(every="2h", hook="look")
+        self.until(lambda s: (self.d / "looked").exists() and not s["jobs"] and s["timetable"][0]["last"])
+        self.until(lambda s: not list((self.home / "logs").glob("*")))
+        self.assertEqual([e for e in self.state()["feed"] if e["job"]], [])
+        (self.d / "new").touch()
+        self.timer(every="3h", hook="look")
+        self.until(lambda s: any(j["title"] == "Seven" and j["status"] == "done" for j in s["jobs"]))
+        self.timer(every="4h", hook="fails")
+        self.until(lambda s: s["cards"])
+        time.sleep(4)
+        self.assertEqual(sorted(j["pipeline"] for j in self.state()["jobs"]), ["fails", "found", "look"])
+
+    def test_the_list_of_the_timers(self):
+        import datetime as dt
+        file = self.repo / ".pipeflows/timers.json"
+        self.file("p", {**HOOK, "needs": ["input"]})
+        self.serve()
+        self.run_("stop")
+        self.until(lambda s: s["stopped"])
+        now = dt.datetime.now()
+        day = lambda n: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][(now + dt.timedelta(days=n)).weekday()]
+        at = lambda n, h, m=0: (now + dt.timedelta(days=n)).replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
+        due = {}
+        for t, next_ in (({"at": "00:00"}, at(1, 0)), ({"at": ["23:59", "00:00"], "days": [day(1)]}, at(1, 0)), ({"at": "12:30", "days": [day(3), day(5)]}, at(3, 12, 30)), ({"at": "00:00", "days": [day(0)]}, at(7, 0))):
+            self.timer(hook="p", **t)
+            due[json.dumps(t)] = next_
+        shown = self.until(lambda s: s["timetable"] if len(s["timetable"]) == 4 and all(t["on"] for t in s["timetable"]) else None)
+        self.assertEqual({json.dumps({k: t[k] for k in ("at", "days") if k in t}): t["next"] for t in shown}, due)
+        for bad in ({"at": "00:00", "hook": "p"}, {"at": "9", "hook": "p"}, {"every": "1h"}):
+            self.assertTrue(self.run_("timer-save", "--file", file, "on", json.dumps(bad), code=1))
+        all_ = json.loads(file.read_text())
+        file.write_text(json.dumps([{**all_[0], "at": "01:00"}, *all_[1:]]))
+        self.until(lambda s: [t["on"] for t in s["timetable"]] == [False, True, True, True])  # changed by hand: off
+        file.write_text("{")
+        self.run_("timer-save", "--file", file, "on", '{"every": "9h", "hook": "p"}', code=1)
+        self.assertEqual(file.read_text(), "{", "a list with a mistake is left as it is")
+        self.assertEqual(self.state()["jobs"], [])
+
+    @unittest.skipUnless(os.environ.get("SLOW"), "takes more than a minute: SLOW=1")
+    def test_a_timer_makes_up_once_for_what_it_missed(self):
+        self.file("p", {**HOOK, "needs": ["input"], "run": "echo x >> \"$FAKE/log\"; false", "else": "end"})
+        count = lambda: (self.d / "log").read_text().count("x") if (self.d / "log").exists() else 0
+        self.serve()
+        self.timer(every="1m", hook="p")
+        self.until(lambda s: count() == 1)
+        self.leave()
+        time.sleep(62)
+        self.serve()
+        self.until(lambda s: count() == 2)
+        time.sleep(3)
+        self.assertEqual(count(), 2)
+
+    # -- numbers and the past
+
+    def test_the_price(self):
+        id = self.begin(ONLY, REVIEW, answers=[{"usd": 3, "written": 300}, {"outcome": "failed", "summary": "It blinks", "usd": 1, "written": 10}, {"usd": 4, "written": 100}, {"usd": 1, "written": 30}])
+        f = self.job(id, "done")["file"]
+        n = json.loads(self.run_("numbers", "--file", f, "--json"))
+        build, review = n["steps"]
+        self.assertEqual((n["usd"], n["priced"], build["usd"], build["written"], build["models"], review["usd"], review["back"], review["whys"][0]["why"]), (6, 1, 4, 400, ["claude-x"], 2, 1, "It blinks"))
+        self.assertAlmostEqual(build["share"], 4 / 6)
+
+    def test_the_past_comes_in_parts(self):
+        f = self.file("p", {**HOOK, "needs": ["input"]})
+        self.serve()
+        ids = [self.run_("start", "--file", f, i) for i in "abc"]
+        for id in ids:
+            self.job(id, "done")
+        past = lambda n: json.loads(self.run_("past", "shop", n))
+        self.assertEqual((len(past(2)["jobs"]), past(2)["more"], {j["id"] for j in past(3)["jobs"]}, past(3)["more"], past(1)["jobs"][0]["id"] in ids), (2, True, set(ids), False, True))
+        self.assertEqual(json.loads(self.run_("past", "nothing", 5)), {"jobs": [], "more": False})
+
+
+if __name__ == "__main__":
+    unittest.main()

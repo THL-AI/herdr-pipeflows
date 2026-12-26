@@ -1,0 +1,20 @@
+{
+  "name": "part",
+  "about": "The smallest one",
+  "input": "anything",
+  "setup": {
+    "run": "true"
+  },
+  "steps": [
+    {
+      "id": "only",
+      "title": "Only step",
+      "kind": "check",
+      "needs": [
+        "input"
+      ],
+      "gives": "out",
+      "run": "echo \"$IN_INPUT\""
+    }
+  ]
+}
