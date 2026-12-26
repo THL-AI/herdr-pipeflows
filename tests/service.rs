@@ -29,9 +29,15 @@ impl Service {
 }
 
 fn serve(d: &Path) -> Service {
+    serve_with(d, &[])
+}
+
+/// The same, with more variables.
+fn serve_with(d: &Path, more: &[(&str, &Path)]) -> Service {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
     command
         .arg("serve")
+        .envs(more.iter().copied())
         .env("PIPEFLOWS_HOME", d.join("home"))
         .env("CLAUDECODE", "1")
         .stderr(Stdio::null());
@@ -190,6 +196,20 @@ fn a_failure_asks_the_user_and_holds_no_place() {
     assert_eq!(state["cards"][0]["why"], "exit code 3\nlooked\nit is red");
 }
 
+/// The same as in `the_next_step_gets_what_a_real_run_gives` of the rehearsal.
+#[test]
+fn a_command_without_output_and_one_ended_by_a_signal() {
+    let d = folder("signal");
+    let _service = serve(&d);
+    let second = "[ \"$IN_OUT_0\" = 'exit code 0' ] && printf '  a\\n'";
+    let third = "[ \"$IN_OUT_1\" = $'exit code 0\\n  a' ] && kill -9 $$";
+    let id = start(&d, &["true", second, third], &["x"]);
+    assert_eq!(job(&d, &id, "waiting")["at"], 2);
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["cards"][0]["why"], "exit code 137");
+}
+
 #[test]
 fn the_service_ends_and_comes_back() {
     let d = folder("back");
@@ -314,6 +334,33 @@ fn work_that_is_on_no_branch_is_kept() {
     );
     assert_eq!(before, after);
     assert_eq!(in_shop(&d, "git show side:a.txt"), "x\n");
+}
+
+/// So a hook or an alias of git starts the service.
+#[test]
+fn a_git_that_points_to_the_project_does_no_harm() {
+    let d = folder("pointed");
+    make_repo(&d);
+    let look = "git status -b --porcelain -uall; git rev-parse HEAD; cksum .git/index";
+    let before = in_shop(&d, look);
+    let git = d.join("shop/.git");
+    let _service = serve_with(
+        &d,
+        &[("GIT_DIR", &git), ("GIT_INDEX_FILE", &git.join("index"))],
+    );
+    for (run, is_kept) in [
+        ("git add .; git rev-parse --show-toplevel", false),
+        ("git commit -q --allow-empty -m x", true),
+    ] {
+        let id = start_with(&d, &[run], json!({"run": "git status"}), &["x"]);
+        job(&d, &id, "done");
+        assert_eq!(kept(&d, &id), is_kept, "{run}");
+        assert_eq!(in_shop(&d, look), before, "{run}");
+        if !is_kept {
+            let work = d.join("home/work").join(&id);
+            assert!(printed(&d, &id, "001-s0").ends_with(&format!("{}\n", work.display())));
+        }
+    }
 }
 
 #[test]

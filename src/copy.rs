@@ -1,11 +1,12 @@
 //! The copy of the project where a job works: a git worktree of its own. The folder of the user is only read.
 
-use crate::command::{Broken, Task};
+use crate::command::{Broken, Task, bash, program};
 use crate::folders::{self, git};
-use crate::json::{self, fits, text, texts};
+use crate::json::{self, fits, texts};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fs, io};
@@ -33,12 +34,11 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
         if had.contains(setup) {
             continue;
         }
-        for pattern in texts(setup, "copy") {
-            bring(task, pattern)?;
-        }
+        bring(&texts(setup, "copy"), &task.repo, &task.work, |from, to| {
+            put(task, from, to)
+        })?;
         if json::has(setup, "run") {
-            let mut command = task.command("bash", &task.work);
-            command.args(["-c", "--", text(setup, "run")]);
+            let command = task.at(&task.work, bash(setup, &BTreeMap::new()));
             task.must("setup: the command", command, task.minutes)?;
         }
         had.push(setup.clone());
@@ -84,7 +84,7 @@ fn make(task: &Task) -> Result<(), Broken> {
     let _ = fs::remove_dir(&old);
     fs::create_dir_all(folders::home().join("work"))?;
     let run = |args: &[&str]| {
-        let mut command = task.command("git", &task.repo);
+        let mut command = task.at(&task.repo, program("git"));
         // In English, as we look for a word in what it says.
         command
             .args(args)
@@ -117,43 +117,70 @@ fn make(task: &Task) -> Result<(), Broken> {
     ])
 }
 
-/// Copies files that git ignores from the folder of the user. What is in the copy already stays as it is.
-fn bring(task: &Task, pattern: &str) -> Result<(), Broken> {
-    let found = find(&task.repo, pattern);
-    if found.is_empty() {
-        let repo = task.repo.display();
-        return Err(Broken::Error(format!(
-            "setup: there is no {pattern} in {repo}"
-        )));
-    }
-    for name in found {
-        let (from, to) = (task.repo.join(&name), task.work.join(&name));
-        // The slash says that it is a folder, which git cannot see where there is none yet.
-        let slash = if from.is_dir() { "/" } else { "" };
-        let shown = format!("{}{slash}", name.display());
-        if git(&task.work, &["check-ignore", "--", &shown]).is_err() {
-            return Err(Broken::Error(format!(
-                "setup: git does not ignore {shown}, so a step could commit it"
-            )));
+/// `copy` of a `setup`: brings files that git ignores from the folder of the user into a copy of the project.
+/// What is in the copy already stays as it is. `put` copies one file or folder; `rehearse` has a simpler one.
+pub fn bring<E: From<String>>(
+    patterns: &[&str],
+    repo: &Path,
+    copy: &Path,
+    put: impl Fn(&Path, &Path) -> Result<(), E>,
+) -> Result<(), E> {
+    for pattern in patterns {
+        let found = find(repo, pattern);
+        if found.is_empty() {
+            let repo = repo.display();
+            return Err(format!("setup: there is no {pattern} in {repo}").into());
         }
-        if to.symlink_metadata().is_ok() {
-            continue;
+        for name in found {
+            let (from, to) = (repo.join(&name), copy.join(&name));
+            // The slash says that it is a folder, which git cannot see where there is none yet.
+            let slash = if from.is_dir() { "/" } else { "" };
+            let shown = format!("{}{slash}", name.display());
+            if git(copy, &["check-ignore", "--", &shown]).is_err() {
+                return Err(format!(
+                    "setup: git does not ignore {shown}, so a step could commit it. Put it in .gitignore, or in .git/info/exclude"
+                )
+                .into());
+            }
+            if to.symlink_metadata().is_ok() {
+                continue;
+            }
+            let above = to.parent().unwrap_or(copy);
+            fs::create_dir_all(above).map_err(|e| format!("{}: {e}", above.display()))?;
+            put(&from, &to)?;
         }
-        // First beside it: a copy that is cut short must not look like a whole one.
-        let half = folders::tmp(&task.root).join(".pipeflows-setup");
-        if half.exists() {
-            fs::remove_dir_all(&half)?;
-        }
-        fs::create_dir_all(&half)?;
-        let mut command = task.command("cp", &task.repo);
-        // Links in a folder stay links; times stay too, as builds go by them.
-        command.arg("-RpH").arg(&from).arg(half.join("new"));
-        task.must("setup: cp", command, task.minutes)?;
-        fs::create_dir_all(to.parent().unwrap_or(&task.work))?;
-        fs::rename(half.join("new"), &to)?;
-        fs::remove_dir(&half)?;
     }
     Ok(())
+}
+
+/// Copies for a job, which can be stopped. First beside it: a copy that is cut short must not look like a whole one.
+fn put(task: &Task, from: &Path, to: &Path) -> Result<(), Broken> {
+    let half = folders::tmp(&task.root).join(".pipeflows-setup");
+    if half.exists() {
+        fs::remove_dir_all(&half)?;
+    }
+    fs::create_dir_all(&half)?;
+    let command = task.at(&task.repo, cp(from, &half.join("new")));
+    task.must("setup: cp", command, task.minutes)?;
+    fs::rename(half.join("new"), to)?;
+    fs::remove_dir(&half)?;
+    Ok(())
+}
+
+/// Links in a folder stay links; times stay too, as builds go by them.
+fn cp(from: &Path, to: &Path) -> Command {
+    let mut command = program("cp");
+    command.args(["-RpH", "--"]).args([from, to]);
+    command
+}
+
+/// Copies a file or a folder with all that is in it.
+pub fn copy_all(from: &Path, to: &Path) -> Result<(), String> {
+    let done = cp(from, to).output().map_err(|e| format!("cp: {e}"))?;
+    if done.status.success() {
+        return Ok(());
+    }
+    Err(String::from_utf8_lossy(&done.stderr).trim().into())
 }
 
 /// The paths below a folder that fit a pattern with `*` and `?`, which stand for characters of one name.

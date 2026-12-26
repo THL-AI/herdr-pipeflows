@@ -149,9 +149,10 @@ A hook is a name with parameters, inside one project. Every pipeline listens to 
 | Field | Must | Holds | Means |
 |---|---|---|---|
 | `every` | one of the two | a number from 1 to 9999 and `m` or `h`: `30m` | Pulls the hook again and again |
+| `between` | | list of two different times, `HH:MM` as in `at` | Only with `every`: only from the first time on and before the second, on every day. The second may be earlier: then it is over midnight. Without it: at all hours |
 | `at` | one of the two | `HH:MM` from 00:00 to 23:59, or a list of them | Pulls it at these times of the day, by the clock of the computer |
 | `days` | | list of `mon` `tue` `wed` `thu` `fri` `sat` `sun` | Only with `at`: only on these days. Without it: every day |
 | `hook` | yes | name | The hook to pull, so also the name of a pipeline |
 | `with` | | object, name → text | Its parameters. A pipeline with `input` starts without them too |
 
-Whether a timer is on is not in the file: each computer keeps that for itself, and a new or changed entry is off. A time that was missed is made up once.
+Whether a timer is on is not in the file: each computer keeps that for itself, and a new or changed entry is off. A time that was missed is made up once, but never outside of `between`: then it waits until those hours begin.

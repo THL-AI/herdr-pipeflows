@@ -81,3 +81,23 @@ fn commands_are_read_by_bash_and_looked_at_for_a_mac() {
     assert!(out.contains("not run on a Mac: sed -i, timeout 5"), "{out}");
     assert!(!check("sed -i '' s/a/b/ x").1.contains("Mac"));
 }
+
+#[test]
+fn a_timer_says_its_hours() {
+    let d = folder("hours");
+    let check = |timer: Value| {
+        let file = d.join("shop/.pipeflows/timers.json");
+        fs::write(file, json!([timer]).to_string()).unwrap();
+        run(&d, &["check", "shop/.pipeflows/timers.json"])
+    };
+    let (code, out, err) =
+        check(json!({"every": "20m", "between": ["09:00", "19:00"], "hook": "next"}));
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("every 20 min, 09:00 to 19:00\n"), "{out}");
+    let (_, out, _) = check(json!({"every": "1h", "between": ["22:00", "06:00"], "hook": "next"}));
+    assert!(out.contains("every 1 h, 22:00 to 06:00\n"), "{out}");
+    let (code, _, err) =
+        check(json!({"every": "1h", "between": ["09:00", "10:00", "11:00"], "hook": "next"}));
+    assert_eq!(code, 1);
+    assert!(err.contains("holds two different times"), "{err}");
+}

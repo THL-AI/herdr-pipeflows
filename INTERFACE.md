@@ -170,7 +170,7 @@ A job that waits has one card. Answer it with `answer JOB CARD CHOICE`, where `C
 | `on` | Whether it is on |
 | `last` | When it last pulled, or null |
 | `next` | When it pulls next, or null |
-| `every`, `at`, `days`, `hook`, `with` | As in the file |
+| `every`, `between`, `at`, `days`, `hook`, `with` | As in the file |
 
 A `timers.json` with a mistake is one entry with `error` and without what is in the file.
 
