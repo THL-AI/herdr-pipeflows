@@ -6,10 +6,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PIPELINES: &str = ".pipeflows"; // in a repo
+pub const PIPELINES: &str = ".pipeflows"; // in a repo
 
 /// The data folder, see INTERFACE.md.
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     match std::env::var_os("PIPEFLOWS_HOME") {
         Some(folder) => folder.into(),
         None => std::env::home_dir()
@@ -41,6 +41,14 @@ fn project(folder: &Path) -> Option<(String, Option<String>)> {
     let repo = json::read(&folder.join(".repo")).ok();
     let repo = repo.and_then(|r| r.as_str().map(String::from));
     Some((name(folder), repo))
+}
+
+/// The project of a pipeline file and its repo.
+pub fn repo_of(file: &Path) -> Result<(String, String), String> {
+    match file.parent().and_then(project) {
+        Some((name, Some(repo))) => Ok((name, repo)),
+        _ => Err(format!("{} belongs to no known repo", file.display())),
+    }
 }
 
 /// The folders with pipelines that were checked at some time.
@@ -114,10 +122,7 @@ pub fn list() -> Result<String, String> {
 /// `pipeflows unseen`. A job starts from the default branch as it is on the remote; this is what the folder of the user has beyond it.
 pub fn unseen(file: &Path) -> Result<String, String> {
     let file = whole(file)?;
-    let project = file.parent().and_then(project);
-    let Some(repo) = project.and_then(|(_, repo)| repo) else {
-        return Err(format!("{} belongs to no known repo", file.display()));
-    };
+    let (_, repo) = repo_of(&file)?;
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
         // Only looks: git must not lock anything in the folder of the user for it.
