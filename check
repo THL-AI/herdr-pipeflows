@@ -1,0 +1,28 @@
+#!/bin/bash
+# Says whether the repo is sound: ./check. Stops at the first failure and ends with 1.
+# The exam runs only the tests in exam/passing.txt. SLOW=1 ./check adds those of them that take more than a minute.
+cd "$(dirname "$0")" || exit 1
+export CARGO_TARGET_DIR="$PWD/target" # so that we know where the build is
+
+step() { # what it is called, and the command
+  local name=$1
+  shift
+  echo "== $name"
+  "$@" || { echo "./check failed: $name" >&2; exit 1; }
+}
+
+exam() {
+  local names
+  names=$(cat exam/passing.txt) || return 1
+  set -- $names
+  # Without names run.sh would run all tests.
+  if [ $# = 0 ]; then echo "exam/passing.txt is empty, no test to run"; return; fi
+  ENGINE="'$CARGO_TARGET_DIR/debug/pipeflows'" exam/run.sh "$@"
+}
+
+step "format (cargo fmt mends it)" cargo fmt --check
+step "clippy" cargo clippy --all-targets -- -D warnings
+step "tests of the crate" cargo test
+step "debug build" cargo build
+step "exam" exam
+echo "All is well."
