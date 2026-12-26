@@ -363,7 +363,7 @@ fn a_service_that_is_killed_while_a_job_ends_loses_no_work() {
             in_shop(
                 &d,
                 &format!(
-                    "git worktree add -q --detach {work}.old; rm {work}.old/a.txt; echo '[]' > {work}.json"
+                    "git worktree add -q --detach {work}.old/1; rm {work}.old/1/a.txt; echo '[]' > {work}.json"
                 ),
             );
         }
@@ -386,6 +386,62 @@ fn a_service_that_is_killed_while_a_job_ends_loses_no_work() {
         assert_eq!(copies, 1 + usize::from(is_kept));
         assert!(!d.join(format!("home/work/{id}.old")).exists());
     }
+}
+
+/// Gives the user their rights back at the end, also when the test fails, or the folder could not be emptied for the next run.
+struct Rights<'a>(&'a Path);
+
+impl Drop for Rights<'_> {
+    fn drop(&mut self) {
+        let mut chmod = Command::new("chmod");
+        let _ = chmod.args(["-R", "u+w"]).arg(self.0).status();
+    }
+}
+
+#[test]
+fn leftovers_that_cannot_be_deleted_are_told_and_stop_no_new_copy() {
+    let d = folder("leftovers");
+    let _rights = Rights(&d);
+    let read_only = "mkdir -p mod.ignored/a; echo x > mod.ignored/a/f; chmod 555 mod.ignored/a";
+    let run = format!("ls; until [ -e ../go ]; do sleep 0.05; done; {read_only}");
+    let id = start(&d, &[&run], &["x"]);
+    let file = d.join(format!("home/jobs/{id}.json"));
+    let old = d.join(format!("home/work/{id}.old"));
+    let mut service = serve(&d);
+    job(&d, &id, "working");
+    let working = fs::read_to_string(&file).unwrap();
+    fs::write(d.join("home/work/go"), "").unwrap();
+    // The second time as if the service was killed before it could write that the job is done.
+    for times in 1..=2 {
+        job(&d, &id, "done");
+        assert!(!kept(&d, &id));
+        let left = old.join(format!("{times}/mod.ignored/a"));
+        if times == 1 && !left.exists() {
+            let mut user = Command::new("id");
+            let user = user.arg("-u").output().unwrap().stdout;
+            assert_eq!(user, b"0\n", "only root can delete it");
+            return;
+        }
+        assert!(left.join("f").exists());
+        let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+        let said = format!(
+            "Leftovers that could not be deleted are in {}.",
+            old.display()
+        );
+        assert_eq!(state.matches(&said).count(), times);
+        service.end("-TERM");
+        assert_eq!(in_shop(&d, "git worktree list").lines().count(), 1);
+        if times == 1 {
+            fs::write(&file, &working).unwrap();
+            fs::remove_file(d.join("home/logs").join(&id).join("001-s0.log")).unwrap();
+            service = serve(&d);
+            until("the step has run again", || {
+                let text = fs::read_to_string(&file).unwrap();
+                (!text.contains("\"working\"") && text.contains("\"done\"")).then_some(())
+            });
+        }
+    }
+    assert_eq!(printed(&d, &id, "001-s0"), "a.txt\n");
 }
 
 /// Gives the project a remote, `d/remote`, and fetches from it once.

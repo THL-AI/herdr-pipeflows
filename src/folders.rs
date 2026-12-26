@@ -34,7 +34,7 @@ pub fn setups(id: &str) -> PathBuf {
     home().join("work").join(format!("{id}.json"))
 }
 
-/// Where a copy goes to be removed. Nothing in it is needed any more.
+/// Where copies of a job go to be removed, each under a number. Nothing in them is needed any more.
 pub fn old(id: &str) -> PathBuf {
     home().join("work").join(format!("{id}.old"))
 }

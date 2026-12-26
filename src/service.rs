@@ -301,8 +301,7 @@ impl Service {
             return;
         }
         self.tell(job, "Finished", "good");
-        if copy::remove(&job.id, Path::new(&job.repo)) {
-            let text = format!("Its work is kept in {}", folders::work(&job.id).display());
+        for text in copy::remove(&job.id, Path::new(&job.repo)) {
             self.tell(job, &text, "you");
         }
         let tmp = folders::tmp(&job.id);

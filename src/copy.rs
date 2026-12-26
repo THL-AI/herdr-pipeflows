@@ -72,13 +72,16 @@ fn make(task: &Task) -> Result<(), Broken> {
     let lock = lock(&task.repo);
     let _alone = lock.lock().unwrap_or_else(PoisonError::into_inner);
     gone(fs::remove_dir_all(&task.work))?;
+    // The service was killed while it removed a copy. What cannot be deleted stays, and is told when the job ends.
     let old = folders::old(&task.root);
-    if old.exists() {
-        // The service was killed while it removed the copy. Git may still know it, or not any more.
-        fs::remove_dir_all(&old)?;
-        let old = old.to_string_lossy();
-        let _ = git(&task.repo, &["worktree", "remove", "-f", "-f", &old]);
+    for left in fs::read_dir(&old).into_iter().flatten().flatten() {
+        let left = left.path();
+        let _ = fs::remove_dir_all(&left);
+        // Git may still know it, or not any more.
+        let left = left.to_string_lossy();
+        let _ = git(&task.repo, &["worktree", "remove", "-f", "-f", &left]);
     }
+    let _ = fs::remove_dir(&old);
     fs::create_dir_all(folders::home().join("work"))?;
     let run = |args: &[&str]| {
         let mut command = task.command("git", &task.repo);
@@ -184,8 +187,26 @@ fn find(folder: &Path, pattern: &str) -> Vec<PathBuf> {
     found
 }
 
-/// Removes the copy of a job that is over, but not what would be lost with it. True: it is kept.
-pub fn remove(id: &str, repo: &Path) -> bool {
+/// Removes the copy of a job that is over, but not what would be lost with it. Returns what the user has to know of what stays.
+pub fn remove(id: &str, repo: &Path) -> Vec<String> {
+    let mut stays = vec![];
+    if is_kept(id, repo) {
+        let work = folders::work(id);
+        stays.push(format!("Its work is kept in {}", work.display()));
+    }
+    let old = folders::old(id);
+    let _ = fs::remove_dir(&old); // only when it is empty
+    if old.exists() {
+        let old = old.display();
+        stays.push(format!(
+            "Leftovers that could not be deleted are in {old}. No work is in them"
+        ));
+    }
+    stays
+}
+
+/// Removes the copy, or as much of it as can be deleted, if nothing would be lost with it. True: it is kept whole.
+fn is_kept(id: &str, repo: &Path) -> bool {
     let work = folders::work(id);
     if !work.exists() {
         return false;
@@ -211,13 +232,19 @@ pub fn remove(id: &str, repo: &Path) -> bool {
     }
     // The service may be killed at any moment here, and the next one then runs the last step again. So the copy
     // goes away at once, and only then in parts: at its place there is all of it or nothing.
+    // Leftovers of an earlier copy may be there, and git would move this one into them.
     let old = folders::old(id);
-    let (from, to) = (work.to_string_lossy(), old.to_string_lossy());
-    if git(repo, &["worktree", "move", &from, &to]).is_err() {
+    let free = (1..).map(|n| old.join(n.to_string())).find(|f| !f.exists());
+    let to = free.expect("there is always one more number");
+    let (from, to) = (work.to_string_lossy(), to.to_string_lossy());
+    if fs::create_dir_all(&old).is_err() || git(repo, &["worktree", "move", &from, &to]).is_err() {
         return true;
     }
-    if git(repo, &["worktree", "remove", &to]).is_err() {
-        let _ = git(repo, &["worktree", "move", &to, &from]);
+    // Either git refuses and touches nothing, and then the copy can go back. Or it could not delete some file:
+    // then it has forgotten the copy, will not move it, and what is left are leftovers.
+    if git(repo, &["worktree", "remove", &to]).is_err()
+        && git(repo, &["worktree", "move", &to, &from]).is_ok()
+    {
         return true;
     }
     // Last, as a copy without this mark is taken for one that was cut short, and is made anew.
