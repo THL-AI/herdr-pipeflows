@@ -1,2 +1,6 @@
 test_the_format
 test_unseen
+test_a_command_that_takes_too_long
+test_the_past_comes_in_parts
+test_what_is_wrong_is_refused
+test_what_can_be_asked_without_the_service

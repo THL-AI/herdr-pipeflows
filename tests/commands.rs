@@ -1,51 +1,16 @@
 //! What the exam does not try of the commands that need no service.
 
+mod help;
+
+use help::{command, folder, pipeline, run};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-/// An empty folder for one test, with a data folder `home` and a project `shop`.
-fn folder(test: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(d.join("home/private/work")).unwrap();
-    fs::create_dir_all(d.join("shop/.pipeflows")).unwrap();
-    d.canonicalize().unwrap()
-}
-
-/// The exit code, and what was printed on both.
-fn run(d: &Path, args: &[&str]) -> (i32, String, String) {
-    let done = Command::new(env!("CARGO_BIN_EXE_pipeflows"))
-        .args(args)
-        .current_dir(d)
-        .env("PIPEFLOWS_HOME", d.join("home"))
-        .output()
-        .unwrap();
-    let text = |x: Vec<u8>| String::from_utf8(x).unwrap();
-    (
-        done.status.code().unwrap(),
-        text(done.stdout),
-        text(done.stderr),
-    )
-}
+use std::path::Path;
 
 fn list(d: &Path) -> Vec<Value> {
     let (code, out, err) = run(d, &["list"]);
     assert_eq!(code, 0, "{err}");
     serde_json::from_str(&out).unwrap()
-}
-
-fn pipeline(name: &str, step: Value) -> String {
-    let mut s = json!({"id": "a", "title": "A", "gives": "x"});
-    for (key, value) in step.as_object().unwrap() {
-        s[key] = value.clone();
-    }
-    json!({"name": name, "about": "x", "input": "x", "steps": [s]}).to_string()
-}
-
-fn command(run: &str) -> Value {
-    json!({"kind": "check", "needs": ["input"], "run": run})
 }
 
 #[test]
