@@ -498,6 +498,18 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(self.out(id), text + "a.txt\n", "nothing of it is run")
 
+    def test_many_begin_when_main_has_moved(self):
+        """They share one repo, and git lets only one fetch the same branch at a time."""
+        self.settings(maxParallel=6)
+        fetch = "for i in 1 2 3; do git fetch -q origin; done 2> /dev/null; git show origin/main:a.txt"
+        f = self.file("p", {**HOOK, "needs": ["input"], "run": fetch})
+        subprocess.run(f"git clone -q {self.d}/r.git {self.d}/other", shell=True, check=True, env=self.env)
+        self.serve()
+        for round in ("one", "two", "three"):
+            subprocess.run(f"echo {round} > a.txt; git commit -qam x; git push -q origin main", shell=True, check=True, cwd=self.d / "other", env=self.env)
+            for id in [self.run_("start", "--file", f, i) for i in "abcdef"]:
+                self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["done"])
+
     def test_unseen(self):
         f = self.file("p", ONLY)
         def see(command):

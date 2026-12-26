@@ -52,10 +52,14 @@ def live(p):
 lost = d.parent / "lost"
 if lost.exists() and time.time() < float(lost.read_text()): sys.exit(json.dumps({"error": {"kind": "unavailable", "message": "lost the core"}}))
 if a[0] == "run":
-    n = f"t{len(list(d.iterdir())) + 1}"; me = d / n; me.mkdir(); i = a.index("--")
+    i = a.index("--")
+    while True:  # several may start at the same moment
+        n = f"t{len(list(d.iterdir())) + 1}"; me = d / n
+        try: me.mkdir(); break
+        except FileExistsError: pass
     p = subprocess.Popen(a[i + 1:], cwd=a[a.index("--cwd") + 1], env={**os.environ, "TERM_DIR": str(me)}, stdout=open(me / "screen", "w"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    (me / "meta").write_text(json.dumps({"pid": p.pid, "name": a[a.index("--name") + 1], "labels": [a[k + 1] for k in range(i) if a[k] == "--label"], "argv": a[i + 1:]})); print(json.dumps({"address": n})); sys.exit()
-if a[1].startswith("pl-"): a[1] = next((t.name for t in d.iterdir() if json.loads((t / "meta").read_text())["name"] == a[1]), "") or sys.exit(json.dumps({"error": {"kind": "not_found"}}))
+    (me / "new").write_text(json.dumps({"pid": p.pid, "name": a[a.index("--name") + 1], "labels": [a[k + 1] for k in range(i) if a[k] == "--label"], "argv": a[i + 1:]})); (me / "new").rename(me / "meta"); print(json.dumps({"address": n})); sys.exit()
+if a[1].startswith("pl-"): a[1] = next((t.name for t in d.iterdir() if (t / "meta").exists() and json.loads((t / "meta").read_text())["name"] == a[1]), "") or sys.exit(json.dumps({"error": {"kind": "not_found"}}))
 me = d / a[1]
 meta = json.loads((me / "meta").read_text())
 if a[0] == "get":
