@@ -28,8 +28,9 @@ pub fn read(folder: &Path) -> Result<Vec<Value>, Vec<String>> {
 }
 
 fn problems(t: &Value) -> Vec<String> {
-    if !t.is_object() || !unknown(t, &["every", "at", "days", "hook", "with"]).is_empty() {
-        return vec!["holds `every`, or `at` and maybe `days`, and `hook` and maybe `with`".into()];
+    let known = ["every", "between", "at", "days", "hook", "with"];
+    if !t.is_object() || !unknown(t, &known).is_empty() {
+        return vec!["holds `every` and maybe `between`, or `at` and maybe `days`, and `hook` and maybe `with`".into()];
     }
     let mut bad = vec![];
     if has(t, "every") == has(t, "at") {
@@ -42,6 +43,13 @@ fn problems(t: &Value) -> Vec<String> {
         x.as_str()
             .is_some_and(|x| fits(x, "([01][0-9]|2[0-3]):[0-5][0-9]"))
     };
+    let two_times = list(t, "between").len() == 2 && each_once(&t["between"], is_time);
+    if has(t, "between") && (!has(t, "every") || !two_times) {
+        bad.push(
+            r#"`between` goes with `every` and holds two different times: ["09:00", "19:00"]"#
+                .into(),
+        );
+    }
     if has(t, "at") && !is_time(&t["at"]) && !each_once(&t["at"], is_time) {
         bad.push(
             r#"`at` must look like "09:00", or ["13:00", "18:00"] for several times a day"#.into(),
@@ -80,11 +88,15 @@ fn each_once(x: &Value, right: impl Fn(&Value) -> bool) -> bool {
 /// When a valid timer pulls, for people.
 pub fn words(t: &Value) -> String {
     let every = text(t, "every");
+    let hours = match json::texts(t, "between")[..] {
+        [begin, end] => format!(", {begin} to {end}"),
+        _ => String::new(),
+    };
     if let Some(n) = every.strip_suffix('m') {
-        return format!("every {n} min");
+        return format!("every {n} min{hours}");
     }
     if let Some(n) = every.strip_suffix('h') {
-        return format!("every {n} h");
+        return format!("every {n} h{hours}");
     }
     let mut times: Vec<&str> = list(t, "at").iter().filter_map(Value::as_str).collect();
     times.extend(t["at"].as_str());
