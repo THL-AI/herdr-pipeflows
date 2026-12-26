@@ -212,7 +212,7 @@ class Test(unittest.TestCase):
         (self.home / "open.json").write_text("[]")
         self.run_("timer-save", "--file", f, "on", '{"every": "5m", "hook": "part", "with": {"n": "tick"}}')
         t = self.until(lambda s: next((t for t in s["timetable"] if t["on"]), None))
-        self.assertEqual(set(t), fields("### The timetable") - {"at", "days"})
+        self.assertEqual(set(t), fields("### The timetable") - {"between", "at", "days"})
         time.sleep(2.5)
         self.assertEqual(self.state()["jobs"], [], "the project is closed")
         (self.home / "open.json").write_text(json.dumps([str(self.repo)]))
@@ -739,6 +739,27 @@ class Test(unittest.TestCase):
         self.until(lambda s: count() == 2)
         time.sleep(3)
         self.assertEqual(count(), 2)
+
+    def test_a_timer_only_at_some_hours(self):
+        import datetime as dt
+        self.file("p", {**HOOK, "needs": ["input"], "run": "echo \"$IN_INPUT\" >> \"$FAKE/log\""})
+        self.serve()
+        moment = dt.datetime.now()
+        if moment.minute == 59:
+            time.sleep(61 - moment.second)  # the hour must not end meanwhile
+            moment = dt.datetime.now()
+        hour = lambda n: (moment + dt.timedelta(hours=n)).strftime("%H:00")
+        self.timer(every="1h", between=[hour(2), hour(4)], hook="p", **{"with": {"input": "later"}})
+        self.timer(every="1h", between=[hour(0), hour(1)], hook="p", **{"with": {"input": "now"}})
+        self.until(lambda s: (self.d / "log").exists())
+        time.sleep(2)
+        self.assertEqual((self.d / "log").read_text(), "now\n")
+        later, now = self.state()["timetable"]
+        opens = lambda n: (moment.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=n)).timestamp()
+        self.assertEqual((later["between"], later["next"]), ([hour(2), hour(4)], opens(2)))
+        self.assertFalse(later["last"], "it has not pulled yet")
+        self.assertEqual(now["next"], opens(24), "an hour later its hours are over")
+        self.run_("timer-save", "--file", self.repo / ".pipeflows/timers.json", "on", json.dumps({"at": "09:00", "between": ["09:00", "10:00"], "hook": "p"}), code=1)
 
     # -- numbers and the past
 

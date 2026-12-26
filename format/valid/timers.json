@@ -1,5 +1,6 @@
 [
   {"every": "30m", "hook": "part"},
+  {"every": "20m", "between": ["09:00", "19:00"], "hook": "part"},
   {"at": "09:00", "hook": "part", "with": {"input": "a text"}},
   {"at": ["13:00", "18:30"], "days": ["mon", "fri"], "hook": "branch-ready", "with": {"branch": "main"}}
 ]

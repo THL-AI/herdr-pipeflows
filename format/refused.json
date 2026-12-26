@@ -67,6 +67,10 @@
     "not an object": [{"name": "p", "about": "x", "input": "x", "steps": [{"id": "a", "title": "A", "kind": "check", "needs": ["input"], "gives": "x", "run": "true"}]}]
   },
   "timers.json": {
+    "between without every": [{"at": "09:00", "between": ["09:00", "19:00"], "hook": "x"}],
+    "between with one time": [{"every": "2h", "between": ["09:00"], "hook": "x"}],
+    "between twice the same": [{"every": "2h", "between": ["09:00", "09:00"], "hook": "x"}],
+    "between with no time": [{"every": "2h", "between": ["9", "19"], "hook": "x"}],
     "no object": {"every": "2h", "hook": "x"},
     "no hook": [{"every": "2h"}],
     "no time": [{"hook": "x"}],
