@@ -10,12 +10,28 @@ pub const PIPELINES: &str = ".pipeflows"; // in a repo
 
 /// The data folder, see INTERFACE.md.
 pub fn home() -> PathBuf {
-    match std::env::var_os("PIPEFLOWS_HOME") {
+    let folder = match std::env::var_os("PIPEFLOWS_HOME") {
         Some(folder) => folder.into(),
         None => std::env::home_dir()
             .unwrap_or_default()
             .join(".local/share/pipeflows"),
-    }
+    };
+    // Whole, as commands get it too, and they work in other folders.
+    std::path::absolute(&folder).unwrap_or(folder)
+}
+
+pub fn job_file(id: &str) -> PathBuf {
+    home().join("jobs").join(format!("{id}.json"))
+}
+
+/// The folder where the commands of a job work.
+pub fn work(id: &str) -> PathBuf {
+    home().join("work").join(id)
+}
+
+/// The TMPDIR of the commands of a job.
+pub fn tmp(id: &str) -> PathBuf {
+    home().join("tmp").join(id)
 }
 
 /// The whole path of a file. Its folder is taken without links, so that one project does not count as two.
@@ -29,7 +45,7 @@ pub fn whole(file: &Path) -> Result<PathBuf, String> {
 }
 
 /// The name of the project whose pipelines are in this folder, and its repo when it is known. None: it is no folder for pipelines.
-fn project(folder: &Path) -> Option<(String, Option<String>)> {
+pub fn project(folder: &Path) -> Option<(String, Option<String>)> {
     let name = |p: &Path| p.file_name().unwrap_or_default().display().to_string();
     let above = folder.parent()?;
     if name(folder) == PIPELINES {
@@ -71,12 +87,7 @@ pub fn remember(folder: &Path) -> Result<bool, String> {
     let folder = folder.display().to_string();
     if !all.contains(&folder) {
         all.push(folder);
-        let file = home().join("projects.json");
-        let new = home().join(format!("projects.{}.new", std::process::id()));
-        std::fs::create_dir_all(home())
-            .and_then(|()| std::fs::write(&new, format!("{:#}\n", json!(all))))
-            .and_then(|()| std::fs::rename(&new, &file))
-            .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+        json::write(&home().join("projects.json"), &json!(all))?;
     }
     Ok(true)
 }

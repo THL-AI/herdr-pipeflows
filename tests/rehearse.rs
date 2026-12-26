@@ -339,6 +339,38 @@ fn within_seconds(what: &str, is_so: impl Fn() -> bool) {
 }
 
 #[test]
+fn the_next_step_gets_what_a_real_run_gives() {
+    let shop = Shop::new("same");
+    shop.write(
+        &[
+            run("true"),
+            run("[ \"$IN_R1\" = 'exit code 0' ] && printf '  a\\n'"),
+            json!({"run": "[ \"$IN_R2\" = $'exit code 0\\n  a' ] && kill -9 $$", "next": "s4", "else": "s4"}),
+            run("echo \"[$IN_R3]\"; echo \"$PATH\""),
+        ],
+        json!({}),
+    );
+    let d = shop.case("normal");
+    shop.step(&d, "s1", &["ticket=1"]);
+    has(&shop.step(&d, "s2", &[]), &["goes on to: Step 3"]);
+    has(&shop.step(&d, "s3", &[]), &["-- exit code 137"]);
+    let data = format!(":{}:", shop.0.join("home").display());
+    has(&shop.step(&d, "s4", &[]), &["[exit code 137]\n", &data]);
+}
+
+#[test]
+fn nobody_waits_for_what_has_left_the_group() {
+    let shop = Shop::new("left");
+    // In bash, `set -m` gives what runs in the background a group of its own. `setsid` is not on a Mac.
+    shop.write(&[run("set -m; sleep 25 & echo \"pid $!\"")], json!({}));
+    let d = shop.case("normal");
+    let began = Instant::now();
+    let out = shop.step(&d, "s1", &["ticket=1"]);
+    has(&out, &["pid ", "exit code 0"]);
+    assert!(began.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
 fn a_result_with_nul_reaches_the_next_step() {
     let shop = Shop::new("nul");
     shop.write(

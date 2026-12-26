@@ -1,17 +1,29 @@
 mod check;
-mod commands;
+mod command;
+mod copy;
 mod draw;
 mod folders;
+mod job;
 mod json;
 mod pipeline;
 mod rehearse;
+mod service;
+mod state;
 mod timers;
 
 use std::io::Write;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 const USAGE: &str = "\
+pipeflows serve                the service, which runs the jobs; only one runs in a data folder
+pipeflows wake                 starts the service, or starts it again
+pipeflows start --file FILE [--from STEP] [--set NAME=TEXT]... [TEXT]
+                               begins a job and prints its id; TEXT is the first input, and after -- it may begin with a dash
+pipeflows status               what the service does, for people
+pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
+pipeflows numbers --file FILE --json
+                               what a pipeline takes, as JSON; not yet for one with finished jobs
 pipeflows check FILE           what is wrong in a pipeline file or a timers.json; draws it and remembers its project
 pipeflows rehearse ...         tries the commands of a pipeline on a copy of the project; alone it says how
 pipeflows list                 every pipeline of every known project, as JSON
@@ -26,6 +38,23 @@ fn main() -> ExitCode {
         .collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
+        ["serve"] => service::serve(),
+        ["wake"] => wake(),
+        ["start", ref rest @ ..] => match start(rest) {
+            Some(o) => job::start(&o),
+            None => return wrong_usage(),
+        },
+        ["status"] => state::status(),
+        ["past", project, n] => match n.parse() {
+            Ok(n) => state::past(project, n),
+            Err(_) => return wrong_usage(),
+        },
+        ["numbers", "--file", file, "--json"] => state::numbers(Path::new(file)),
+        // Known, so that they are refused and not called wrong usage.
+        ["cancel", job] => Err(job::refuse(job, "cancel a job")),
+        ["answer", job, _, _] | ["answer", job, _, _, _] => Err(job::refuse(job, "answer a card")),
+        ["timer", _, "on" | "off"] => Err("this version cannot turn on a timer yet".into()),
+        ["hook", _, ..] => Err("this version cannot pull a hook yet".into()),
         ["check", file] => check::check(Path::new(file)),
         ["list"] => folders::list(),
         ["unseen", "--file", file] => folders::unseen(Path::new(file)),
@@ -42,12 +71,10 @@ fn main() -> ExitCode {
             eprintln!("{}", rehearse::HOW);
             return ExitCode::from(2);
         }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => return wrong_usage(),
     };
     match result {
+        Ok(text) if text.is_empty() => ExitCode::SUCCESS,
         // Not println!, which panics when the reader has gone, as in `pipeflows list | head`.
         Ok(text) => match writeln!(std::io::stdout(), "{text}") {
             Ok(()) => ExitCode::SUCCESS,
@@ -58,4 +85,58 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn wrong_usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+/// The words after `start`. None: they make no sense.
+fn start<'a>(words: &[&'a str]) -> Option<job::Start<'a>> {
+    let mut o = job::Start::default();
+    let mut texts = vec![];
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "--file" => o.file = words.next()?,
+            "--from" => o.from = Some(words.next()?),
+            "--set" => o.set.push(words.next()?.split_once('=')?),
+            "--" => texts.extend(words.by_ref()),
+            _ if word.starts_with("--") => return None,
+            _ => texts.push(word),
+        }
+    }
+    o.text = texts.first().copied().unwrap_or("");
+    (!o.file.is_empty() && texts.len() < 2).then_some(o)
+}
+
+/// Starts the service, or starts it again. It has to be installed.
+fn wake() -> Result<String, String> {
+    let run = |program: &str, args: &[&str]| {
+        let done = Command::new(program).args(args).output();
+        let done = done.map_err(|e| format!("{program}: {e}"))?;
+        if done.status.success() {
+            return Ok(String::new());
+        }
+        let why = String::from_utf8_lossy(&done.stderr);
+        Err(format!("{program}: {}", why.trim()))
+    };
+    if cfg!(target_os = "macos") {
+        // SAFETY: it only asks for a number and cannot fail.
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let file = std::env::home_dir()
+            .unwrap_or_default()
+            .join("Library/LaunchAgents/pipeflows.plist");
+        // This one fails when it is there already; the next one says what is wrong.
+        let _ = run(
+            "launchctl",
+            &["bootstrap", &domain, &file.to_string_lossy()],
+        );
+        let service = format!("{domain}/pipeflows");
+        return run("launchctl", &["kickstart", "-k", &service]);
+    }
+    // After it fell over several times, systemd would refuse without this.
+    let _ = run("systemctl", &["--user", "reset-failed", "pipeflows"]);
+    run("systemctl", &["--user", "restart", "pipeflows"])
 }

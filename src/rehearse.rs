@@ -1,13 +1,15 @@
 //! `pipeflows rehearse`: tries the commands of a pipeline on a copy of the project, before the first real run.
 
-use crate::commands::{self, program};
+use crate::command::{self, Started, program};
 use crate::json::{self, has, list, name_fits, pairs, text, texts};
-use crate::{folders, pipeline};
+use crate::{copy, folders, pipeline};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -35,6 +37,7 @@ In the folder of a case:
                curl, wget, ssh, scp and rsync fail until they have one. Give one to anything else that publishes, deploys,
                pays or writes outside the folder: that is not stopped by itself
   calls        what those programs were called with
+  log          what the last command printed
 
 git reaches only remotes on this disk, and gh is not signed in, even without a stand-in."#;
 
@@ -63,11 +66,15 @@ exec "$answers/$name" "$@"
 const START_NOTHING: &str = r#"echo "rehearsal, nothing is started: $name $*"
 "#;
 
+/// Ends a process group, whose number is the first line it reads, when nobody holds the other end of its input any more.
+const END_GROUP: &str = r#"trap '' INT TERM HUP
+read -r group && { read -r _; kill -KILL -- "-$group"; }"#;
+
 /// The folder of one case, and its case.json.
 struct Case {
     folder: PathBuf,
     file: PathBuf,
-    results: Map<String, Value>,
+    results: BTreeMap<String, String>,
 }
 
 impl Case {
@@ -84,7 +91,7 @@ impl Case {
         Ok(Case {
             folder,
             file: text(&kept, "file").into(),
-            results: kept["results"].as_object().cloned().unwrap_or_default(),
+            results: serde_json::from_value(kept["results"].clone()).unwrap_or_default(),
         })
     }
 
@@ -116,13 +123,20 @@ impl Case {
             command.env_remove(secret);
         }
         command
-            .env("PATH", commands::path(&[&bin]))
+            .env("PATH", command::path(&[&bin]))
             .env("TMPDIR", self.folder.join("tmp"))
             .env("GH_CONFIG_DIR", self.folder.join("gh"))
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("PIPEFLOWS_JOB", "rehearsal");
         Ok(())
+    }
+
+    /// Runs a command shielded. The exit code, and all that was printed.
+    fn run(&self, mut command: Command) -> Result<(i32, String), String> {
+        self.shield(&mut command)?;
+        attended(&mut command, &self.folder.join("log"))
+            .map_err(|e| format!("cannot run the command: {e}"))
     }
 
     /// The branches and tags of the remote, and where they are.
@@ -139,6 +153,31 @@ impl Case {
         let all = String::from_utf8_lossy(&all);
         all.lines().map(String::from).collect()
     }
+}
+
+/// Runs a command that ends with us, however we end.
+fn attended(command: &mut Command, log: &Path) -> io::Result<(i32, String)> {
+    // Only we hold `alive`, so it closes with us. The helper has its own group, or Ctrl-C would end it too.
+    let (input, mut alive) = io::pipe()?;
+    let mut helper = Command::new("bash")
+        .args(["-c", END_GROUP])
+        .stdin(input)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let mut started = Started::new(command, log)?;
+    writeln!(alive, "{}", started.group())?;
+    let status = loop {
+        match started.over()? {
+            Some(status) => break status,
+            None => std::thread::sleep(command::LOOK),
+        }
+    };
+    helper.kill()?; // the group is gone, and its number may get another meaning
+    helper.wait()?;
+    let output = command::as_text(&fs::read(log)?);
+    Ok((command::exit_code(status), output))
 }
 
 fn wrong(path: &Path) -> impl Fn(io::Error) -> String {
@@ -237,7 +276,7 @@ pub fn new(file: &Path, case: &str) -> Result<String, String> {
     if exclude.exists() {
         let to = repo.join(".git/info");
         fs::create_dir_all(&to).map_err(wrong(&to))?;
-        commands::copy_all(&exclude, &to.join("exclude"))?;
+        copy::copy_all(&exclude, &to.join("exclude"))?;
     }
     let base = if has_remote { "origin/HEAD" } else { "HEAD" };
     git(
@@ -249,11 +288,11 @@ pub fn new(file: &Path, case: &str) -> Result<String, String> {
     if file.parent() == Some(&pipelines) {
         let to = repo.join(folders::PIPELINES);
         fs::create_dir_all(&to).map_err(wrong(&to))?;
-        commands::copy_all(&pipelines.join("."), &to)?;
+        copy::copy_all(&pipelines.join("."), &to)?;
     }
 
     let shown = folder.display().to_string();
-    let results = Map::new();
+    let results = BTreeMap::new();
     Case {
         folder,
         file,
@@ -323,19 +362,18 @@ fn setup(case: &Case, p: &Value) -> Result<Vec<String>, String> {
         return Err("This pipeline has no `setup`".into());
     }
     let work = case.folder.join("work");
-    let copy = texts(setup, "copy");
+    let files = texts(setup, "copy");
     let (_, own) = folders::repo_of(&case.file)?;
-    commands::bring(&copy, Path::new(&own), &work)?;
-    let copied = match copy.is_empty() {
+    copy::bring(&files, Path::new(&own), &work)?;
+    let copied = match files.is_empty() {
         true => "nothing".into(),
-        false => copy.join(", "),
+        false => files.join(", "),
     };
     let mut out = vec![format!("-- copied: {copied}")];
     if has(setup, "run") {
-        let mut command = commands::bash(setup);
-        case.shield(&mut command)?;
+        let mut command = command::bash(setup, &case.results);
         command.current_dir(&work);
-        let (code, output) = commands::run(command)?;
+        let (code, output) = case.run(command)?;
         out.push(output.trim_end().into());
         out.push(format!("-- exit code {code}"));
     }
@@ -363,13 +401,11 @@ fn run(
         let empty = empty.join(", ");
         out.push(format!("(empty, as nothing gave it: {empty})"));
     }
-    let mut command = commands::bash(of);
-    case.shield(&mut command)?;
+    let mut command = command::bash(of, &case.results);
     command
         .current_dir(case.folder.join(folder))
-        .envs(commands::variables(&needs, &case.results))
         .envs(more.iter().copied());
-    let (code, output) = commands::run(command)?;
+    let (code, output) = case.run(command)?;
     out.push(output.trim_end().into());
     out.push(format!("-- exit code {code}"));
     Ok((code, output, out))
@@ -381,7 +417,7 @@ fn beside(case: &Case, p: &Value, entry: &Value) -> Result<Vec<String>, String> 
         let mut with = Map::new();
         for (k, n) in pairs(entry, "with") {
             let value = case.results.get(n.as_str().unwrap_or("")).cloned();
-            with.insert(k.into(), value.unwrap_or("".into()));
+            with.insert(k.into(), value.unwrap_or_default().into());
         }
         let (hook, with) = (text(entry, "hook"), Value::from(with));
         return Ok(vec![format!(
@@ -415,7 +451,7 @@ fn without_command(steps: &[Value], i: usize, told: &[&str]) -> Result<Vec<Strin
 fn with_command(case: &mut Case, steps: &[Value], i: usize) -> Result<Vec<String>, String> {
     let s = &steps[i];
     let (code, output, mut out) = run(case, s, "work", &[])?;
-    let (way, result) = match commands::judge(s, code, &output) {
+    let (way, result) = match command::judge(s, code, &output) {
         Ok(passed) => passed,
         Err(why) => {
             if code == 0 {
@@ -433,7 +469,7 @@ fn with_command(case: &mut Case, steps: &[Value], i: usize) -> Result<Vec<String
         }
     };
     if let Some(gives) = s["gives"].as_str() {
-        case.results.insert(gives.into(), result.into());
+        case.results.insert(gives.into(), result);
     }
     out.push(format!("-- {}", goes_on(steps, i, &way)));
     Ok(out)
@@ -457,7 +493,7 @@ fn goes_back(case: &mut Case, steps: &[Value], i: usize) -> Vec<String> {
     let to = to.unwrap_or(0); // there is one, as the file is valid
     let mut gone = vec![];
     for name in steps[to + 1..=i].iter().filter_map(|s| s["gives"].as_str()) {
-        if case.results.shift_remove(name).is_some() {
+        if case.results.remove(name).is_some() {
             gone.push(name);
         }
     }
