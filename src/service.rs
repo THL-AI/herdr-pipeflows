@@ -639,7 +639,11 @@ impl Service {
                 }
             }
             "cancel" => {
+                let is_running = self.running.contains_key(&job.id);
                 self.close_run(job, Outcome::Stopped, "Cancelled");
+                if is_running && job.parent.is_some() {
+                    self.interrupt(job);
+                }
                 let title = text(&step, "title");
                 let why = format!("The user cancelled it at the step {title}.");
                 job.refused = Some(why);
@@ -657,6 +661,19 @@ impl Service {
                 };
                 job.arrive();
             }
+        }
+    }
+
+    /// Stops the agent of a called pipeline that is cancelled. Its tab stays, but the caller goes on in the same copy,
+    /// so it must not work there any more.
+    fn interrupt(&mut self, job: &Job) {
+        let step = &job.steps[job.at];
+        let tab = job.tabs.get(text(step, "id"));
+        let tab = tab.filter(|t| job.is_by_agent() && job.has_its_work(t));
+        if tab.is_some_and(|t| !herdr::interrupt(&t.address)) {
+            let title = text(step, "title");
+            let text = format!("Herdr does not answer, so {title} may still be at work");
+            self.tell(job, &text, "you");
         }
     }
 

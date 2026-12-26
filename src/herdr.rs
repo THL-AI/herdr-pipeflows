@@ -144,18 +144,31 @@ fn kill(address: &str) -> Result<(), Trouble> {
     core(&["kill", address], 10).map(|_| ())
 }
 
+/// Asks again for some seconds while Herdr is away, as when it starts again.
+fn again(ask: impl Fn() -> Result<(), Trouble>) -> Result<(), Trouble> {
+    let began = Instant::now();
+    loop {
+        match ask() {
+            Err(Trouble::Away(_)) if began.elapsed() <= Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Presses the stop key of an agent, which stays in its tab. When that does not work, it ends the agent.
+/// False: Herdr was away for too long, and the agent may go on.
+pub fn interrupt(address: &str) -> bool {
+    match again(|| core(&["interrupt", address], 10).map(|_| ())) {
+        Ok(()) | Err(Trouble::Gone) => true,
+        Err(_) => close(&[address]),
+    }
+}
+
 /// Ends the programs in these tabs. False: Herdr was away for too long, and some may live on.
 pub fn close(addresses: &[&str]) -> bool {
-    let close = |address: &str| {
-        let began = Instant::now();
-        while let Err(Trouble::Away(_)) = kill(address) {
-            if began.elapsed() > Duration::from_secs(10) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(300));
-        }
-        true
-    };
+    let close = |address: &str| !matches!(again(|| kill(address)), Err(Trouble::Away(_)));
     std::thread::scope(|scope| {
         let all: Vec<_> = addresses
             .iter()

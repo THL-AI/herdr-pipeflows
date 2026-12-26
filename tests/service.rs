@@ -835,6 +835,59 @@ fn a_cancel_ends_the_agent_and_only_the_user_can_do_it() {
     assert_eq!(run(&d, &["hand-in", &id, "2", "done", "late"]).0, 1);
 }
 
+/// The caller goes on in the same copy, so the agent must not work there any more. `can_interrupt`: whether Herdr does that.
+fn cancel_below(test: &str, can_interrupt: bool) {
+    let d = folder(test);
+    let _agents = Agents(&d);
+    make_repo(&d);
+    let inner = json!({"id": "a", "title": "A", "kind": "agent", "needs": ["input"], "gives": "x", "do": "work"});
+    let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "y"});
+    for (name, step) in [("inner", inner), ("outer", call)] {
+        let p = json!({"name": name, "about": "x", "input": "x", "steps": [step]});
+        let file = d.join(format!("shop/.pipeflows/{name}.json"));
+        fs::write(file, p.to_string()).unwrap();
+    }
+    // Left alone, the first one writes into the copy while the second one is there.
+    let answers = json!([{"sleep": 5, "sh": "touch \"$FAKE/went-on\""}, {"sleep": 6}]);
+    let mut service = serve_agents(&d, answers);
+    service.end("-TERM");
+    let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 30, "stepMinutes": 0.02}"#;
+    fs::write(d.join("home/settings.json"), settings).unwrap();
+    if !can_interrupt {
+        let hc = fs::read_to_string(d.join("hc")).unwrap();
+        let broken = hc.replace("(me / \"interrupt\").touch()", "sys.exit(\"no\")");
+        assert_ne!(hc, broken);
+        fs::write(d.join("hc"), broken).unwrap();
+    }
+    let _service = serve_fakes(&d);
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    let first = job(&d, id, "waiting")["child"].clone();
+    let first = first.as_str().unwrap();
+    assert_eq!(run(&d, &["answer", first, "1", "cancel"]).0, 0);
+    job(&d, first, "cancelled");
+    until("the caller asks", || {
+        (job(&d, id, "waiting")["child"] == Value::Null).then_some(())
+    });
+    assert_eq!(run(&d, &["answer", id, "1", "again"]).0, 0);
+    job(&d, id, "done");
+    let calls = told(&d);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["cwd"], calls[1]["cwd"]);
+    assert!(!d.join("went-on").exists(), "two agents were in one copy");
+}
+
+#[test]
+fn a_cancel_of_a_called_pipeline_stops_its_agent() {
+    cancel_below("cancel-below", true);
+}
+
+#[test]
+fn an_agent_that_cannot_be_interrupted_is_ended() {
+    cancel_below("cancel-below-kill", false);
+}
+
 #[test]
 fn work_that_is_too_long_for_an_argument_comes_in_a_file() {
     let d = folder("words");
