@@ -64,6 +64,8 @@ pub struct Job {
     pub mcp: bool,
     /// Id of a step -> where its agent was last.
     pub tabs: BTreeMap<String, Tab>,
+    /// The address of the tab where the user has started a `try`, or "".
+    pub try_tab: String,
     /// The number of the current run. An agent has to name it, so that one whose step is over can change nothing.
     pub ticket: u64,
     /// The checklist of the agent: each item with its mark.
@@ -267,6 +269,7 @@ fn new(
         agent: p["agent"].as_str().unwrap_or("claude").into(),
         mcp: p["mcp"] != false,
         tabs: BTreeMap::new(),
+        try_tab: String::new(),
         ticket: 0,
         plan: vec![],
         feedback: String::new(),

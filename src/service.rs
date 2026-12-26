@@ -229,6 +229,14 @@ impl Service {
                 let option = option.ok_or("this is no answer to the card")?;
                 self.answer(&mut job, &option, text(command, "note").trim());
             }
+            "try" => {
+                let address = text(command, "address");
+                if job.top(&self.jobs).is_over() {
+                    // The other tabs of the job are closed already.
+                    herdr::close(&[address]);
+                }
+                job.try_tab = address.into();
+            }
             "hand-in" | "plan" => {
                 if !job.takes(command["ticket"].as_u64().unwrap_or(0)) {
                     return Err("this step is over".into());
@@ -816,6 +824,7 @@ impl Service {
         let mut tabs: Vec<&str> = vec![];
         for job in called.chain([&*job]) {
             tabs.extend(job.tabs.values().map(|t| t.address.as_str()));
+            tabs.extend(Some(job.try_tab.as_str()).filter(|t| !t.is_empty()));
         }
         if !herdr::close(&tabs) {
             let text = "Herdr does not answer, so tabs of its agents may still be open";

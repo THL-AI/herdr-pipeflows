@@ -383,7 +383,7 @@ fn limit(screen: &str) -> Option<String> {
 
 /// The name of the tab of a step in Herdr, which takes 32 characters at most. The same one after a crash, so that the agent which that left
 /// behind is replaced and not doubled. Each data folder has its own names.
-fn name(step: &str) -> String {
+pub fn name(step: &str) -> String {
     let text = format!("{}/{step}", folders::home().display());
     // FNV-1a: short, and the same in every version of this program.
     let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {

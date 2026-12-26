@@ -23,3 +23,4 @@ test_an_agent_asks_and_may_not_answer_itself
 test_a_question_can_be_answered_in_the_tab
 test_a_restart_inside_a_called_pipeline
 test_a_talk_and_a_no
+test_the_words_of_a_card
