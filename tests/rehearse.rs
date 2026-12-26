@@ -140,6 +140,40 @@ fn steps_run_like_real_ones_and_the_project_stays_as_it_was() {
     assert!(!d.parent().unwrap().exists());
 }
 
+/// So a hook or an alias of git starts us in a linked worktree.
+#[test]
+fn a_git_that_points_to_the_project_does_no_harm() {
+    let shop = Shop::new("pointed");
+    shop.write(
+        &[run(
+            "git commit -q --allow-empty -m rehearsed; git push -q origin HEAD:main; git log -1 --format=%s; echo \"[$GIT_DIR$GIT_INDEX_FILE]\"",
+        )],
+        json!({"setup": {"run": "git config x.y z; git rev-parse --git-common-dir"}}),
+    );
+    shop.sh("git commit -q --allow-empty -m unpushed", "shop");
+    let look = "git for-each-ref; git symbolic-ref HEAD; git status --short; git worktree list; git -C ../r.git for-each-ref; cat .git/config; cksum .git/index";
+    let before = shop.sh(look, "shop");
+    let dir = shop.0.join("shop/.git");
+    let pointed = |args: &[&str]| {
+        let mut c = shop.command(env!("CARGO_BIN_EXE_pipeflows"));
+        c.env("GIT_DIR", &dir)
+            .env("GIT_INDEX_FILE", dir.join("index"));
+        let done = c.arg("rehearse").args(args).output().unwrap();
+        assert_eq!(shop.sh(look, "shop"), before, "{args:?}");
+        let text = String::from_utf8([done.stdout, done.stderr].concat()).unwrap();
+        assert!(done.status.success(), "{text}");
+        text.trim().to_string()
+    };
+    let d = pointed(&["new", shop.file().to_str().unwrap(), "normal"]);
+    has(&pointed(&["step", &d, "setup"]), &["/normal/repo/.git\n"]);
+    let out = pointed(&["step", &d, "s1", "ticket=1"]);
+    has(
+        &out,
+        &["rehearsed\n[]\n", "on the remote: refs/heads/main "],
+    );
+    pointed(&["push", &d, "main", "b.txt", "by others"]);
+}
+
 #[test]
 fn a_project_without_a_remote() {
     let shop = Shop::new("alone");

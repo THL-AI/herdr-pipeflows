@@ -25,7 +25,26 @@ const GRACE: Duration = Duration::from_secs(5);
 /// How often to look whether a command is over.
 pub const LOOK: Duration = Duration::from_millis(50);
 
-/// A program with the PATH of the user, and without the variables of an agent or a tab that may have started us.
+/// With these git works in another repo than that of its folder. Hooks and aliases get them. `git rev-parse --local-env-vars` lists them.
+const OF_A_REPO: [&str; 15] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// A program with the PATH of the user, and without the variables of an agent, a tab or a git that may have started us.
 pub fn program(name: &str) -> Command {
     let mut command = Command::new(name);
     for (key, _) in std::env::vars_os() {
@@ -34,6 +53,9 @@ pub fn program(name: &str) -> Command {
         if theirs.iter().any(|t| name.starts_with(t)) {
             command.env_remove(&key);
         }
+    }
+    for name in OF_A_REPO {
+        command.env_remove(name);
     }
     if let Ok(path) = path(&[]) {
         command.env("PATH", path); // else it keeps the one that we have
