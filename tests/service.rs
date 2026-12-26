@@ -892,7 +892,10 @@ fn an_agent_that_cannot_be_interrupted_is_ended() {
 fn work_that_is_too_long_for_an_argument_comes_in_a_file() {
     let d = folder("words");
     let _agents = Agents(&d);
-    let _service = serve_agents(&d, json!([{"sh": "cp \"$TMPDIR\"/*.md \"$FAKE/work.md\""}]));
+    let _service = serve_agents(
+        &d,
+        json!([{"sh": "cp \"$TMPDIR\"/*.md \"$FAKE/work.tmp\"; mv \"$FAKE/work.tmp\" \"$FAKE/work.md\""}]),
+    );
     let long = "é".repeat(30_000);
     // Without its way to hand in, which stands in the file, the stand-in cannot go on.
     start_agent(&d, &[&long, &long]);
