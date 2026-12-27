@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    /// It waits for the only place of its `single` pipeline. Nothing of it has run yet.
+    InLine,
     Queued,
     Working,
     /// It has called another pipeline and waits for that. It takes no place.
@@ -37,6 +39,9 @@ pub struct Job {
     pub setups: Vec<Value>,
     /// Which results a caller gets. None: that of the last step that was passed.
     pub gives: Vec<String>,
+    /// What happens beside the work, as in the file.
+    #[serde(default)]
+    pub on: Vec<Value>,
     /// The job that called it.
     pub parent: Option<String>,
     /// The job that the user started: itself, or the first of those that called.
@@ -98,6 +103,12 @@ pub struct Job {
     pub cards: u64,
     pub card: Option<Value>,
     pub created: f64,
+    /// When it got the only place of its `single` pipeline. None: it is still in line, or there is no such place.
+    #[serde(default)]
+    pub entered: Option<f64>,
+    /// It is over, but not all of its `ended` commands have run. Until then it keeps its place.
+    #[serde(default)]
+    pub is_leaving: bool,
     pub since: f64,
 }
 
@@ -205,7 +216,7 @@ pub fn start(o: &Start) -> Result<String, String> {
     let id = new_id(text(&p, "name"));
     let mut job = new(id, &file, &p, title, results)?;
     (job.at, job.from) = (from, from);
-    job.arrive();
+    job.line_up(&p);
     inbox::send(&json!({"cmd": "start", "job": job}))?;
     Ok(job.id)
 }
@@ -236,6 +247,7 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
             job.setups.push(setup);
         }
     }
+    job.line_up(&p);
     Ok(job)
 }
 
@@ -244,7 +256,7 @@ fn called(file: &Path, step: &Value) -> PathBuf {
     file.with_file_name(format!("{}.json", text(step, "pipeline")))
 }
 
-/// A job of a valid pipeline, at its first step.
+/// A job of a valid pipeline, at its first step. It still has to `line_up`.
 fn new(
     id: String,
     file: &Path,
@@ -260,7 +272,7 @@ fn new(
         let file = folder.join(".repo");
         return Err(format!("{} must hold the path of the repo", file.display()));
     };
-    let mut job = Job {
+    Ok(Job {
         root: id.clone(),
         id,
         project,
@@ -271,6 +283,7 @@ fn new(
         steps: list(p, "steps").to_vec(),
         setups: p.get("setup").into_iter().cloned().collect(),
         gives: texts(p, "gives").into_iter().map(String::from).collect(),
+        on: list(p, "on").to_vec(),
         parent: None,
         children: BTreeMap::new(),
         status: Status::Queued,
@@ -303,13 +316,36 @@ fn new(
         cards: 0,
         card: None,
         created: now(),
+        entered: None,
+        is_leaving: false,
         since: 0.0,
-    };
-    job.arrive();
-    Ok(job)
+    })
 }
 
 impl Job {
+    /// Begins its first step, or stands in line for the only place of its pipeline.
+    fn line_up(&mut self, p: &Value) {
+        self.arrive();
+        if p["single"] == true {
+            self.status = Status::InLine;
+        }
+    }
+
+    /// Whether it has the only place of its `single` pipeline, also while it waits for the user.
+    fn has_place(&self) -> bool {
+        self.entered.is_some() && (!self.is_over() || self.is_leaving)
+    }
+
+    /// The job that this one, which is in line, waits for.
+    pub fn is_after<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
+        jobs.values().find(|j| j.file == self.file && j.has_place())
+    }
+
+    /// When its work began, without the time in line.
+    pub fn start(&self) -> f64 {
+        self.entered.unwrap_or(self.created)
+    }
+
     /// It has come to its step, which has to begin now.
     pub fn arrive(&mut self) {
         let is_call = self.steps[self.at]["kind"] == "pipeline";
@@ -568,9 +604,10 @@ fn not_yet(p: &Value, file: &Path, from: usize) -> Option<String> {
             }
         }
     }
-    let field = has(p, "on").then_some("on");
-    let field = field.or((p["single"] == true).then_some("single"));
-    field.map(|f| format!("a pipeline with `{f}`"))
+    let mut on = list(p, "on").iter();
+    let is_other = |e: &Value| e["when"] != "ended" || has(e, "hook");
+    on.any(is_other)
+        .then(|| "a pipeline with anything but `ended` commands in `on`".into())
 }
 
 /// The name of the pipeline and four characters that no job of it has.

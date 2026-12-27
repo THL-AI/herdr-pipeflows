@@ -102,6 +102,7 @@ fn row(
     }
     let status = match deepest.status {
         Status::Calling => Status::Working, // the called one is about to begin, or has just ended
+        Status::InLine => Status::Queued,
         status => status,
     };
     let run = running.get(&deepest.id);
@@ -110,7 +111,12 @@ fn row(
     let mut note: String = match status {
         Status::Queued if control.stopped => "stopped by you".into(),
         Status::Queued if now() < control.until => "waits for the limit".into(),
-        Status::Queued => "waits for a free place".into(),
+        Status::Queued | Status::InLine => match deepest.is_after(jobs) {
+            Some(other) if deepest.status == Status::InLine => {
+                format!("waits for {}, in use by {}", deepest.pipeline, other.title)
+            }
+            _ => "waits for a free place".into(),
+        },
         Status::Working | Status::Calling => run
             .and_then(|r| doing(deepest, r))
             .unwrap_or(format!("{title} has started")),
@@ -148,7 +154,8 @@ fn row(
         spent += job.waits.get(text(&job.steps[i], "id")).unwrap_or(&0.0);
         if i == job.at {
             spent += match child {
-                Some(child) => now() - child.created,
+                Some(child) if child.status == Status::InLine => 0.0,
+                Some(child) => now() - child.start(),
                 None if job.is_running() => now() - job.begun,
                 None if job.card.is_some() => now() - job.since,
                 None => 0.0,
