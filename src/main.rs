@@ -28,6 +28,8 @@ pipeflows serve                the service, which runs the jobs; only one runs i
 pipeflows wake                 starts the service, or starts it again
 pipeflows start --file FILE [--from STEP] [--set NAME=TEXT]... [TEXT]
                                begins a job and prints its id; TEXT is the first input, and after -- it may begin with a dash
+pipeflows hook NAME [--repo FOLDER] [--set NAME=TEXT]... [--title TITLE]
+                               starts every pipeline of the project that listens to this hook
 pipeflows status               what the service does, for people
 pipeflows doctor               whether all is there that the jobs need, and Herdr does what we ask of it
 pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
@@ -76,6 +78,10 @@ fn main() -> ExitCode {
         },
         ["answer", job, card, choice] => inbox::answer(job, card, choice, ""),
         ["answer", job, card, choice, note] => inbox::answer(job, card, choice, note),
+        ["hook", name, ref rest @ ..] => match hook(name, rest) {
+            Some(o) => inbox::hook(&o),
+            None => return wrong_usage(),
+        },
         ["cancel", job] => inbox::cancel(job),
         ["stop"] => inbox::to_all(&serde_json::json!({"cmd": "stop"})),
         ["continue"] => inbox::to_all(&serde_json::json!({"cmd": "continue"})),
@@ -103,7 +109,6 @@ fn main() -> ExitCode {
         },
         // Known, so that they are refused and not called wrong usage.
         ["timer", _, "on" | "off"] => Err("this version cannot turn on a timer yet".into()),
-        ["hook", _, ..] => Err("this version cannot pull a hook yet".into()),
         ["check", file] => check::check(Path::new(file)),
         ["list"] => folders::list(),
         ["unseen", "--file", file] => folders::unseen(Path::new(file)),
@@ -158,6 +163,26 @@ fn start<'a>(words: &[&'a str]) -> Option<job::Start<'a>> {
     }
     o.text = texts.first().copied().unwrap_or("");
     (!o.file.is_empty() && texts.len() < 2).then_some(o)
+}
+
+/// The words after `hook NAME`. None: they make no sense.
+fn hook<'a>(name: &'a str, words: &[&'a str]) -> Option<inbox::Hook<'a>> {
+    let mut o = inbox::Hook {
+        name,
+        repo: ".",
+        set: vec![],
+        title: "",
+    };
+    let mut words = words.iter().copied();
+    while let Some(word) = words.next() {
+        match word {
+            "--repo" => o.repo = words.next()?,
+            "--set" => o.set.push(words.next()?.split_once('=')?),
+            "--title" => o.title = words.next()?,
+            _ => return None,
+        }
+    }
+    Some(o)
 }
 
 /// The words after `numbers`. None: they make no sense.

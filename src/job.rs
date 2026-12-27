@@ -35,12 +35,18 @@ pub struct Job {
     pub steps: Vec<Value>,
     /// What the copy of the project needs: the `setup` of all that called it, then its own.
     pub setups: Vec<Value>,
+    /// What happens beside the work, see "On" in FORMAT.md.
+    #[serde(default)]
+    pub on: Vec<Value>,
     /// Which results a caller gets. None: that of the last step that was passed.
     pub gives: Vec<String>,
     /// The job that called it.
     pub parent: Option<String>,
     /// The job that the user started: itself, or the first of those that called.
     pub root: String,
+    /// It, or the first of those that called it, was started by a hook and not by the user.
+    #[serde(default)]
+    pub by_hook: bool,
     /// Id of a step -> id of the job that it called.
     pub children: BTreeMap<String, String>,
     pub status: Status,
@@ -168,17 +174,28 @@ pub fn clip(text: &str, characters: usize) -> String {
     format!("{start}\n\n[...]\n\n{end}")
 }
 
-/// What the command line says about a new job.
+/// What the command line, or a hook, says about a new job.
 #[derive(Default)]
 pub struct Start<'a> {
     pub file: &'a str,
     pub from: Option<&'a str>,
     pub set: Vec<(&'a str, &'a str)>,
     pub text: &'a str,
+    /// What it is called. Without it: the first line of its first input.
+    pub title: &'a str,
+    /// A hook may give more than the pipeline takes.
+    pub by_hook: bool,
 }
 
 /// `pipeflows start`: puts a whole job into the inbox, so nothing can refuse it later. Returns its id.
 pub fn start(o: &Start) -> Result<String, String> {
+    let job = make(o)?;
+    inbox::send(&json!({"cmd": "start", "job": job}))?;
+    Ok(job.id)
+}
+
+/// A new job that nobody has called, at the step where it begins.
+pub fn make(o: &Start) -> Result<Job, String> {
     let file = folders::whole(Path::new(o.file))?;
     let p = pipeline::read(&file).map_err(|bad| bad[0].clone())?;
     let steps = list(&p, "steps");
@@ -195,19 +212,24 @@ pub fn start(o: &Start) -> Result<String, String> {
     let results = given(&p, from, o)?;
     let first = pipeline::inputs(&p)[0].0;
     let about = text(&p, "about");
-    let title = [o.text, results.get(first).map_or("", String::as_str), about]
-        .into_iter()
-        .flat_map(str::lines)
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
+    let title = [
+        o.title,
+        o.text,
+        results.get(first).map_or("", String::as_str),
+        about,
+    ]
+    .into_iter()
+    .flat_map(str::lines)
+    .map(str::trim)
+    .find(|l| !l.is_empty())
+    .unwrap_or_default();
     let title = title.chars().take(90).collect();
     let id = new_id(text(&p, "name"));
     let mut job = new(id, &file, &p, title, results)?;
     (job.at, job.from) = (from, from);
+    job.by_hook = o.by_hook;
     job.arrive();
-    inbox::send(&json!({"cmd": "start", "job": job}))?;
-    Ok(job.id)
+    Ok(job)
 }
 
 /// The job that a step calls. It works in the copy of its caller.
@@ -227,6 +249,7 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let mut job = new(id, &file, &p, caller.title.clone(), results.collect())?;
     job.parent = Some(caller.id.clone());
     job.root = caller.root.clone();
+    job.by_hook = caller.by_hook;
     job.mcp &= caller.mcp;
     // Its first step has to know why the work is done once more.
     job.feedback = caller.feedback.clone();
@@ -270,8 +293,10 @@ fn new(
         title,
         steps: list(p, "steps").to_vec(),
         setups: p.get("setup").into_iter().cloned().collect(),
+        on: list(p, "on").to_vec(),
         gives: texts(p, "gives").into_iter().map(String::from).collect(),
         parent: None,
+        by_hook: false,
         children: BTreeMap::new(),
         status: Status::Queued,
         at: 0,
@@ -516,6 +541,9 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
     let mut out = BTreeMap::new();
     for (name, value) in &o.set {
         if !names.contains(name) {
+            if o.by_hook {
+                continue;
+            }
             let names = names.join(", ");
             return Err(format!("there is no input {name}; it has {names}"));
         }
@@ -568,9 +596,7 @@ fn not_yet(p: &Value, file: &Path, from: usize) -> Option<String> {
             }
         }
     }
-    let field = has(p, "on").then_some("on");
-    let field = field.or((p["single"] == true).then_some("single"));
-    field.map(|f| format!("a pipeline with `{f}`"))
+    (p["single"] == true).then(|| "a pipeline with `single`".into())
 }
 
 /// The name of the pipeline and four characters that no job of it has.

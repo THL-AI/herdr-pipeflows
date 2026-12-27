@@ -262,6 +262,14 @@ impl Service {
                 self.begin(job.map_err(|e| e.to_string())?);
                 return Ok(true);
             }
+            "hook" => {
+                let with = serde_json::from_value(command["with"].clone());
+                let with = with.map_err(|e| e.to_string())?;
+                let by = self.jobs.get(text(command, "job")).cloned();
+                let [hook, repo, title] = ["hook", "repo", "title"].map(|k| text(command, k));
+                self.pull(hook, repo, &with, title, by.as_ref());
+                return Ok(true);
+            }
             "stop" => {
                 self.control.stopped = true;
                 self.running.values().for_each(Running::halt);
@@ -344,9 +352,64 @@ impl Service {
             return; // taken by a service that crashed before it could remove the command
         }
         let title = text(&job.steps[job.at], "title");
-        let text = format!("Started {} from {title}", job.pipeline);
+        let who = if job.by_hook {
+            "A hook started"
+        } else {
+            "Started"
+        };
+        let text = format!("{who} {} from {title}", job.pipeline);
         self.tell(&job, &text, "plain");
         self.jobs.insert(job.id.clone(), job);
+    }
+
+    /// Starts each pipeline of a project that listens to a hook. The job that has pulled it, if one has, waits for none of them.
+    fn pull(
+        &mut self,
+        hook: &str,
+        repo: &str,
+        with: &BTreeMap<String, String>,
+        title: &str,
+        by: Option<&Job>,
+    ) {
+        let mut say = |text: &str, level: &str| match by {
+            Some(job) => self.tell(job, text, level),
+            None => {
+                let project = Path::new(repo).file_name().unwrap_or_default();
+                let project = project.to_string_lossy();
+                self.add_event(None, &format!("hook {hook}"), &project, text, level);
+            }
+        };
+        let files = match folders::listeners(Path::new(repo), hook) {
+            Ok(files) => files,
+            Err(why) => return say(&format!("The hook {hook} started nothing: {why}"), "back"),
+        };
+        if files.is_empty() {
+            say(&format!("The hook {hook}: nothing listens to it"), "plain");
+        }
+        let mut jobs = vec![];
+        for file in files {
+            let name = pipeline::name(&file);
+            let start = job::Start {
+                file: &file.to_string_lossy(),
+                set: with.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+                title,
+                by_hook: true,
+                ..job::Start::default()
+            };
+            match job::make(&start) {
+                Ok(job) => {
+                    say(&format!("The hook {hook} starts {name}"), "plain");
+                    jobs.push(job);
+                }
+                Err(why) => {
+                    let text = format!("The hook {hook} did not start {name}: {why}");
+                    say(&text, "back");
+                }
+            }
+        }
+        for job in jobs {
+            self.begin(job);
+        }
     }
 
     /// Fewer places stop nothing: what works goes on, and the next one waits longer.
@@ -361,14 +424,23 @@ impl Service {
     }
 
     fn tell(&mut self, job: &Job, text: &str, level: &str) {
-        let event = json!({"at": now(), "job": job.id, "title": job.title, "project": job.project, "text": text, "level": level});
-        self.feed.insert(0, event);
-        self.feed.truncate(200);
+        self.add_event(Some(&job.id), &job.title, &job.project, text, level);
     }
 
     /// What the user did to all jobs at once.
     fn tell_all(&mut self, text: &str) {
-        let event = json!({"at": now(), "job": null, "title": "", "project": "", "text": text, "level": "you"});
+        self.add_event(None, "", "", text, "you");
+    }
+
+    fn add_event(
+        &mut self,
+        job: Option<&str>,
+        title: &str,
+        project: &str,
+        text: &str,
+        level: &str,
+    ) {
+        let event = json!({"at": now(), "job": job, "title": title, "project": project, "text": text, "level": level});
         self.feed.insert(0, event);
         self.feed.truncate(200);
     }

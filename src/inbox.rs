@@ -5,9 +5,11 @@ use crate::command::as_text;
 use crate::herdr::{self, Trouble};
 use crate::job::{Job, now};
 use crate::json::{self, list, pairs, text};
-use crate::{agent, folders, state};
+use crate::{agent, folders, pipeline, state};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::Path;
 
 pub fn send(command: &Value) -> Result<(), String> {
     let time = (now() * 1e6) as u64;
@@ -48,6 +50,31 @@ pub fn answer(id: &str, card: &str, choice: &str, note: &str) -> Result<String, 
     }
     send(&json!({"cmd": "answer", "job": id, "card": open["id"], "choice": choice, "note": note}))?;
     Ok(String::new())
+}
+
+/// What `pipeflows hook` says.
+pub struct Hook<'a> {
+    pub name: &'a str,
+    pub repo: &'a str,
+    pub set: Vec<(&'a str, &'a str)>,
+    pub title: &'a str,
+}
+
+/// `pipeflows hook`. Agents and commands of a job may pull one too.
+pub fn hook(o: &Hook) -> Result<String, String> {
+    let repo = folders::repo_around(Path::new(o.repo))?;
+    let files = folders::listeners(&repo, o.name)?;
+    let with: BTreeMap<&str, &str> = o.set.iter().copied().collect();
+    let job = std::env::var("PIPEFLOWS_JOB").unwrap_or_default();
+    send(
+        &json!({"cmd": "hook", "hook": o.name, "repo": repo, "with": with, "title": o.title, "job": job}),
+    )?;
+    let names: Vec<String> = files.iter().map(|f| pipeline::name(f)).collect();
+    let names = match names.is_empty() {
+        true => "nothing".into(),
+        false => names.join(", "),
+    };
+    Ok(format!("Pulled. Listening: {names}"))
 }
 
 /// `pipeflows stop`, `continue` and `parallel`.

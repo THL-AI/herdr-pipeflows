@@ -114,6 +114,42 @@ pub fn files(folder: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The files of the project with this repo that a hook starts, also those with a mistake.
+pub fn listeners(repo: &Path, hook: &str) -> Result<Vec<PathBuf>, String> {
+    let repo = (repo.canonicalize()).map_err(|e| format!("{}: {e}", repo.display()))?;
+    let mut out = vec![];
+    for folder in known()? {
+        let folder = Path::new(&folder);
+        let of = project(folder).and_then(|(_, repo)| Path::new(&repo?).canonicalize().ok());
+        if of.as_ref() != Some(&repo) {
+            continue;
+        }
+        let mut files = files(folder);
+        files.retain(|f| {
+            let p = json::read(f).unwrap_or_default();
+            pipeline::hears(&p, &pipeline::name(f), hook)
+        });
+        out.extend(files);
+    }
+    Ok(out)
+}
+
+/// The folder of the user for a folder in a git project. From the copy of a job, too, it is the user's own.
+pub fn repo_around(folder: &Path) -> Result<PathBuf, String> {
+    let ask = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--show-toplevel",
+    ];
+    let both = git(folder, &ask).map_err(|why| {
+        format!("This is no folder of a git project. Say which one: --repo FOLDER\n{why}")
+    })?;
+    let (common, top) = both.split_once('\n').unwrap_or((&both, &both));
+    // A submodule has its git folder in another place.
+    Ok(Path::new(common.strip_suffix("/.git").unwrap_or(top)).into())
+}
+
 /// `pipeflows list`. A file with a mistake is an entry that says so.
 pub fn list() -> Result<String, String> {
     let mut out = vec![];

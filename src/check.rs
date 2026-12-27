@@ -87,16 +87,11 @@ fn check_pipeline(file: &Path, folder: &Path) -> Result<Vec<String>, Vec<String>
     }
     // A mistake in the timers is told when they are checked themselves.
     for t in timers::read(folder).unwrap_or_default() {
-        if hears(&p, text(&t, "hook")) {
+        if pipeline::hears(&p, &name, text(&t, "hook")) {
             out.push(format!("Started by a timer: {}", timers::words(&t)));
         }
     }
     Ok(out)
-}
-
-/// Every pipeline listens to the hook with its own name, and to the one in its `hook`.
-fn hears(p: &Value, hook: &str) -> bool {
-    p["name"] == hook || p["hook"] == hook
 }
 
 /// What a hook does in this folder, for people. `from` is what pulls it, with its `with`.
@@ -104,7 +99,7 @@ fn starts(folder: &Path, hook: &str, from: &Value, is_timer: bool) -> String {
     let all = folders::files(folder).into_iter();
     let listeners: Vec<Value> = all
         .filter_map(|f| pipeline::read(&f).ok())
-        .filter(|p| hears(p, hook))
+        .filter(|p| pipeline::hears(p, text(p, "name"), hook))
         .collect();
     let names: Vec<&str> = listeners.iter().map(|p| text(p, "name")).collect();
     let mut out = match names.is_empty() {

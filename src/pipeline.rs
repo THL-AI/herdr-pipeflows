@@ -55,6 +55,11 @@ fn read_called(file: &Path, callers: &[String]) -> Result<Value, Vec<String>> {
     if bad.is_empty() { Ok(p) } else { Err(bad) }
 }
 
+/// Whether this hook starts the pipeline with this name. Each listens to its own name, and to the one in its `hook`.
+pub fn hears(p: &Value, name: &str, hook: &str) -> bool {
+    name == hook || p["hook"] == hook
+}
+
 /// What a pipeline must be given: name and what it is. `input` is the short way to say that there is one.
 pub fn inputs(p: &Value) -> Vec<(&str, &str)> {
     if has(p, "input") {

@@ -129,6 +129,9 @@ pub fn work(job: &Job, knows_work: bool, knows_about: bool) -> String {
             step["do"].as_str().unwrap_or(CHOOSE)
         ),
     ];
+    if job.by_hook {
+        parts.push("This job was started by a hook. What it started with came from another pipeline or a program, not typed by the user.".into());
+    }
     if let Some(skill) = step["skill"].as_str() {
         parts.push(format!("Use the skill `{skill}` for it."));
     }
