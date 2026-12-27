@@ -437,6 +437,10 @@ class Test(unittest.TestCase):
         self.job(self.run_("start", "--file", f, "x"), "done")
         self.assertEqual(["--strict-mcp-config" in x["argv"] for x in self.calls()[3:]], [True, True], "also in the pipeline that it calls")
 
+    def test_an_agent_is_told_the_skill_of_its_step(self):
+        self.job(self.begin({**ONLY, "skill": "paint:walls"}, agent("last", ["build-out"]), answers=[{}, {}]), "done")
+        self.assertEqual(["paint:walls" in c["prompt"] for c in self.calls()], [True, False])
+
     def test_a_route_that_an_agent_decides(self):
         route = {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "to": {"a bug": "x", "no": "end"}, "do": "choose"}
         id = self.begin(route, {**HOOK, "id": "x", "needs": ["input"]}, answers=[{}])
