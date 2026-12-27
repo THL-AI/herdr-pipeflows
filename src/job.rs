@@ -1,6 +1,6 @@
 //! A job: what `start` makes, the service moves on, and `jobs/<id>.json` keeps.
 
-use crate::json::{self, has, list, pairs, text, texts};
+use crate::json::{has, list, pairs, text, texts};
 use crate::{folders, inbox, pipeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,6 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    /// It waits for the only place of its `single` pipeline. Nothing of it has run yet.
+    InLine,
     Queued,
     Working,
     /// It has called another pipeline and waits for that. It takes no place.
@@ -104,6 +106,12 @@ pub struct Job {
     pub cards: u64,
     pub card: Option<Value>,
     pub created: f64,
+    /// When it got the only place of its `single` pipeline. None: it is still in line, or there is no such place.
+    #[serde(default)]
+    pub entered: Option<f64>,
+    /// It is over, but not all of its last commands have run. Until then it keeps its place.
+    #[serde(default)]
+    pub is_leaving: bool,
     pub since: f64,
 }
 
@@ -206,9 +214,6 @@ pub fn make(o: &Start) -> Result<Job, String> {
             .position(|s| s["id"] == id)
             .ok_or(format!("there is no step {id}"))?,
     };
-    if let Some(what) = not_yet(&p, &file, from) {
-        return Err(format!("this version cannot run {what} yet"));
-    }
     let results = given(&p, from, o)?;
     let first = pipeline::inputs(&p)[0].0;
     let about = text(&p, "about");
@@ -228,7 +233,7 @@ pub fn make(o: &Start) -> Result<Job, String> {
     let mut job = new(id, &file, &p, title, results)?;
     (job.at, job.from) = (from, from);
     job.by_hook = o.by_hook;
-    job.arrive();
+    job.line_up(&p);
     Ok(job)
 }
 
@@ -237,9 +242,6 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let step = &caller.steps[caller.at];
     let file = called(Path::new(&caller.file), step);
     let p = pipeline::read(&file).map_err(|bad| format!("{}: {}", file.display(), bad[0]))?;
-    if let Some(what) = not_yet(&p, &file, 0) {
-        return Err(format!("this version cannot run {what} yet"));
-    }
     let value = |name: &Value| {
         let name = name.as_str().unwrap_or("");
         caller.results.get(name).cloned().unwrap_or_default()
@@ -259,6 +261,7 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
             job.setups.push(setup);
         }
     }
+    job.line_up(&p);
     Ok(job)
 }
 
@@ -267,7 +270,7 @@ fn called(file: &Path, step: &Value) -> PathBuf {
     file.with_file_name(format!("{}.json", text(step, "pipeline")))
 }
 
-/// A job of a valid pipeline, at its first step.
+/// A job of a valid pipeline, at its first step. It still has to `line_up`.
 fn new(
     id: String,
     file: &Path,
@@ -283,7 +286,7 @@ fn new(
         let file = folder.join(".repo");
         return Err(format!("{} must hold the path of the repo", file.display()));
     };
-    let mut job = Job {
+    Ok(Job {
         root: id.clone(),
         id,
         project,
@@ -293,8 +296,8 @@ fn new(
         title,
         steps: list(p, "steps").to_vec(),
         setups: p.get("setup").into_iter().cloned().collect(),
-        on: list(p, "on").to_vec(),
         gives: texts(p, "gives").into_iter().map(String::from).collect(),
+        on: list(p, "on").to_vec(),
         parent: None,
         by_hook: false,
         children: BTreeMap::new(),
@@ -328,13 +331,36 @@ fn new(
         cards: 0,
         card: None,
         created: now(),
+        entered: None,
+        is_leaving: false,
         since: 0.0,
-    };
-    job.arrive();
-    Ok(job)
+    })
 }
 
 impl Job {
+    /// Begins its first step, or stands in line for the only place of its pipeline.
+    fn line_up(&mut self, p: &Value) {
+        self.arrive();
+        if p["single"] == true {
+            self.status = Status::InLine;
+        }
+    }
+
+    /// Whether it has the only place of its `single` pipeline, also while it waits for the user.
+    fn has_place(&self) -> bool {
+        self.entered.is_some() && (!self.is_over() || self.is_leaving)
+    }
+
+    /// The job that this one, which is in line, waits for.
+    pub fn is_after<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
+        jobs.values().find(|j| j.file == self.file && j.has_place())
+    }
+
+    /// When its work began, without the time in line.
+    pub fn start(&self) -> f64 {
+        self.entered.unwrap_or(self.created)
+    }
+
     /// It has come to its step, which has to begin now.
     pub fn arrive(&mut self) {
         let is_call = self.steps[self.at]["kind"] == "pipeline";
@@ -581,30 +607,6 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
         made.push(text(s, "gives"));
     }
     Ok(out)
-}
-
-/// What the file has that the engine does not do yet. It is refused, as leaving it out would give the job another meaning.
-/// Steps that a job from the step `from` on never comes to do not matter.
-fn not_yet(p: &Value, file: &Path, from: usize) -> Option<String> {
-    let steps = list(p, "steps");
-    let goes_back_to = |s: &Value| steps.iter().position(|to| to["id"] == s["back"]["to"]);
-    let mut first = from;
-    while let Some(to) = steps[first..].iter().filter_map(goes_back_to).min()
-        && to < first
-    {
-        first = to;
-    }
-    for s in &steps[first..] {
-        if s["kind"] == "pipeline" {
-            let file = called(file, s);
-            // Whether it can be read at all, the check of the caller has said.
-            let what = json::read(&file).ok().and_then(|p| not_yet(&p, &file, 0));
-            if what.is_some() {
-                return what;
-            }
-        }
-    }
-    (p["single"] == true).then(|| "a pipeline with `single`".into())
 }
 
 /// The name of the pipeline and four characters that no job of it has.

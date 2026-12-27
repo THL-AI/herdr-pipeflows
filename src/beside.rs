@@ -11,16 +11,25 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 const MINUTES: f64 = 1.0;
 
-/// How one of them ended, for the feed.
+/// What came of commands that were given together.
 pub struct Ended {
-    /// The id of its job.
+    /// The id of their job.
     pub job: String,
-    pub text: String,
-    pub is_good: bool,
+    /// A text about each for the feed, with its level.
+    pub told: Vec<(String, &'static str)>,
+    /// These were the last commands of the job, and all have run.
+    pub has_left: bool,
+}
+
+/// Commands of one job with their titles.
+struct Batch {
+    job: String,
+    commands: Vec<(String, Command)>,
+    is_last: bool,
 }
 
 pub struct Beside {
-    commands: Sender<(String, String, Command)>,
+    batches: Sender<Batch>,
     ended: Receiver<Ended>,
     /// How many wait or run.
     pub left: usize,
@@ -30,34 +39,45 @@ pub struct Beside {
 
 impl Beside {
     pub fn new() -> Beside {
-        let (commands, waiting) = mpsc::channel::<(String, String, Command)>();
+        let (batches, waiting) = mpsc::channel::<Batch>();
         let (sender, ended) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let is_stopped = stop.clone();
         std::thread::spawn(move || {
-            for (job, title, command) in waiting {
-                let why = run(command, &is_stopped).err();
-                let is_good = why.is_none();
-                let end = why.map_or("done".into(), |why| format!("failed. {why}"));
-                let text = format!("{title}: {end}");
+            for batch in waiting {
                 // Nobody listens any more when the service has ended.
-                let _ = sender.send(Ended { job, text, is_good });
+                let _ = sender.send(batch.run(&is_stopped));
             }
         });
         Beside {
-            commands,
+            batches,
             ended,
             left: 0,
             stop,
         }
     }
 
-    pub fn add(&mut self, job: &str, title: &str, command: Command) {
-        let sent = self.commands.send((job.into(), title.into(), command));
+    pub fn add(&mut self, job: &str, command: (String, Command)) {
+        self.send(job, vec![command], false);
+    }
+
+    /// The last commands of a job that is over, maybe none. When the service ends before they have all run, it does not say so:
+    /// the next one runs them again.
+    pub fn leave(&mut self, job: &str, commands: Vec<(String, Command)>) {
+        self.send(job, commands, true);
+    }
+
+    fn send(&mut self, job: &str, commands: Vec<(String, Command)>, is_last: bool) {
+        let job = job.into();
+        let sent = self.batches.send(Batch {
+            job,
+            commands,
+            is_last,
+        });
         self.left += usize::from(sent.is_ok());
     }
 
-    /// The next one that has ended since we asked last.
+    /// The next ones that have ended since we asked last.
     pub fn next_ended(&mut self) -> Option<Ended> {
         let ended = self.ended.try_recv().ok()?;
         self.left -= 1;
@@ -65,24 +85,49 @@ impl Beside {
     }
 }
 
-/// Err: why it failed, in one line.
-fn run(command: Command, stop: &AtomicBool) -> Result<(), String> {
-    const STOPPED: &str = "The service ended before it was over";
+impl Batch {
+    fn run(self, stop: &AtomicBool) -> Ended {
+        let mut told = vec![];
+        for (title, command) in self.commands {
+            told.push(match run(command, stop) {
+                Ok(()) => (format!("{title}: done"), "plain"),
+                Err(None) if self.is_last => {
+                    return Ended {
+                        job: self.job,
+                        told: vec![],
+                        has_left: false,
+                    };
+                }
+                Err(why) => {
+                    let why = why.unwrap_or("The service ended before it was over".into());
+                    (format!("{title}: failed. {why}"), "back")
+                }
+            });
+        }
+        Ended {
+            job: self.job,
+            told,
+            has_left: self.is_last,
+        }
+    }
+}
+
+/// Err: why it failed, in one line. None: it was stopped, as the service ends.
+fn run(command: Command, stop: &AtomicBool) -> Result<(), Option<String>> {
     if stop.load(Ordering::Relaxed) {
-        return Err(STOPPED.into());
+        return Err(None);
     }
     let log = folders::home().join("beside.log");
-    let could_not = |e: io::Error| format!("It could not run: {e}");
+    let could_not = |e: io::Error| Some(format!("It could not run: {e}"));
     let file = File::create(&log).map_err(could_not)?;
     match command::wait(command, file, MINUTES, stop).map_err(could_not)? {
         End::Exit(status) if status.success() => Ok(()),
         End::Exit(status) => {
             let printed = command::read_ends(&log, 0).map_err(could_not)?;
-            let last = command::last_line(&printed).map(|l| format!(". {l}"));
-            let code = command::exit_code(status);
-            Err(format!("Exit code {code}{}", last.unwrap_or_default()))
+            let code = || format!("exit code {}", command::exit_code(status));
+            Err(Some(command::last_line(&printed).unwrap_or_else(code)))
         }
-        End::Late => Err("It was stopped after a minute".into()),
-        End::Stopped => Err(STOPPED.into()),
+        End::Late => Err(Some("It was stopped after a minute".into())),
+        End::Stopped => Err(None),
     }
 }

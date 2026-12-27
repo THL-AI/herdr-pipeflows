@@ -277,15 +277,6 @@ fn a_start_in_the_middle_and_what_start_refuses() {
         let args = [&["start", "--file", file], args].concat();
         assert_eq!(run(&d, &args).0, code, "{args:?}");
     }
-    let mut single: Value = serde_json::from_str(&pipeline("p", command("true"))).unwrap();
-    single["single"] = json!(true);
-    fs::write(d.join(file), single.to_string()).unwrap();
-    let (code, _, err) = run(&d, &["start", "--file", file, "x"]);
-    assert_eq!(
-        (code, err.contains("a pipeline with `single`")),
-        (1, true),
-        "{err}"
-    );
 }
 
 /// The line in the feed about work that is kept.
@@ -1316,6 +1307,72 @@ fn a_command_that_is_cancelled_is_over_first_and_its_log_is_closed() {
     assert!(!is_alive(&agents(&d)[0]));
 }
 
+/// The texts of the feed with this level, the newest first.
+fn feed(d: &Path, level: &str) -> Vec<String> {
+    let text = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state: Value = serde_json::from_str(&text).unwrap();
+    let mut feed = state["feed"].as_array().unwrap().clone();
+    feed.retain(|e| e["level"] == level);
+    let texts = feed.iter().map(|e| e["text"].as_str().unwrap().into());
+    texts.collect()
+}
+
+#[test]
+fn a_single_pipeline_is_free_after_the_last_commands_of_a_cancelled_job() {
+    let d = folder("single");
+    make_repo(&d);
+    // The first time the last command takes too long for this service.
+    let down = "echo \"$EVENT_TEXT $EVENT_PIPELINE $IN_INPUT\" >> ended; [ -e again ] || { touch again; sleep 50; }; [ ! -e hold ] || until [ -e go ]; do sleep 0.05; done";
+    let p = json!({"name": "one", "about": "x", "input": "x", "single": true,
+        "steps": [step("a", json!({"run": "[ \"$IN_INPUT\" != first ] || sleep 50"}))],
+        "on": [{"when": "ended", "title": "Down", "needs": ["input"], "run": down},
+               {"when": "ended", "title": "Bad", "run": "echo oh no; false"}]});
+    fs::write(d.join("shop/.pipeflows/one.json"), p.to_string()).unwrap();
+    fs::write(d.join("shop/hold"), "").unwrap();
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 3}"#).unwrap();
+    let start = |input: &str| {
+        let file = "shop/.pipeflows/one.json";
+        let (code, out, err) = run(&d, &["start", "--file", file, input]);
+        assert_eq!(code, 0, "{err}");
+        out.trim().to_string()
+    };
+    let mut service = serve(&d);
+    let first = start("first");
+    job(&d, &first, "working");
+    let second = start("second");
+    let j = job(&d, &second, "queued");
+    assert_eq!(j["note"], "waits for one, in use by first");
+
+    assert_eq!(run(&d, &["cancel", &first]).0, 0);
+    job(&d, &first, "cancelled");
+    let ended = |lines: &str| {
+        until(lines, || {
+            let text = fs::read_to_string(d.join("shop/ended")).ok()?;
+            (text == lines).then_some(())
+        });
+    };
+    ended("cancelled one first\n");
+    let began = Instant::now();
+    service.end("-TERM");
+    assert!(began.elapsed() < Duration::from_secs(20));
+    let _service = serve(&d);
+    ended("cancelled one first\ncancelled one first\n");
+    std::thread::sleep(Duration::from_secs(1));
+    let j = job(&d, &second, "queued");
+    assert_eq!(j["note"], "waits for one, in use by first");
+    fs::write(d.join("shop/go"), "").unwrap();
+    job(&d, &second, "done");
+    ended("cancelled one first\ncancelled one first\ndone one second\n");
+    until("both have told how it went", || {
+        let is = |level: &str, text: &str| feed(&d, level) == vec![text; 2];
+        let done = feed(&d, "plain")
+            .iter()
+            .filter(|t| *t == "Down: done")
+            .count();
+        (is("back", "Bad: failed. oh no") && done == 2).then_some(())
+    });
+}
+
 #[test]
 fn what_is_said_while_the_service_is_down_is_kept() {
     let d = folder("down");
@@ -1587,6 +1644,7 @@ fn prices_come_from_all_agents_and_outlive_their_conversations() {
 }
 
 /// Commands beside the work have some seconds to finish when the service ends, as no other service runs them again.
+/// Only the `ended` ones it does, see `a_single_pipeline_is_free_after_the_last_commands_of_a_cancelled_job`.
 #[test]
 fn what_runs_beside_the_work_when_something_goes_back_and_the_service_ends() {
     let d = folder("beside");
@@ -1600,9 +1658,9 @@ fn what_runs_beside_the_work_when_something_goes_back_and_the_service_ends() {
     ]);
     let on = json!([
         {"when": "back", "title": "Back", "run": "echo \"$EVENT_PIPELINE, $EVENT_TEXT, $PIPEFLOWS_JOB\" > ../back"},
-        {"when": "ended", "title": "Quick", "run": "sleep 2; touch ../quick"},
-        {"when": "ended", "title": "Slow", "run": "echo $$ > ../pid; sleep 50"},
-        {"when": "ended", "title": "Later", "run": "touch ../later"},
+        {"when": "done", "title": "Quick", "run": "sleep 2; touch ../quick"},
+        {"when": "done", "title": "Slow", "run": "echo $$ > ../pid; sleep 50"},
+        {"when": "done", "title": "Later", "run": "touch ../later"},
     ]);
     let p = json!({"name": "p", "about": "x", "input": "x", "steps": steps, "on": on});
     fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
@@ -1710,4 +1768,81 @@ fn done_comes_only_without_a_failure_at_the_end() {
         assert_eq!(lines("ended"), ended, "{name}");
         assert_eq!(lines("done"), done, "{name}");
     }
+}
+
+/// What is in line has not started: not for the feed, and not for `on` of its caller. The place is also free only after `done`.
+#[test]
+fn a_single_pipeline_with_hooks_and_a_caller() {
+    let d = folder("single-hooks");
+    make_repo(&d);
+    let write = |name: &str, p: Value| {
+        let file = format!("shop/.pipeflows/{name}.json");
+        fs::write(d.join(file), p.to_string()).unwrap();
+    };
+    write(
+        "one",
+        json!({"name": "one", "about": "x", "input": "x", "single": true, "steps": [step("a", json!({}))],
+            "on": [{"when": "done", "title": "Done", "run": "echo done >> ../log; until [ -e ../go ]; do sleep 0.05; done"},
+                   {"when": "ended", "hook": "after", "with": {"input": "input"}}]}),
+    );
+    write(
+        "after",
+        json!({"name": "after", "about": "x", "input": "x", "steps": [step("a", json!({}))]}),
+    );
+    write(
+        "p",
+        json!({"name": "p", "about": "x", "input": "x", "steps": [call("one", json!({}))],
+            "on": [{"when": "started", "title": "Tell", "run": "echo started >> ../log"}]}),
+    );
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 3}"#).unwrap();
+    let _service = serve(&d);
+    let hook = |input: &str| {
+        let bin = env!("CARGO_BIN_EXE_pipeflows");
+        let home = d.join("home");
+        let home = home.display();
+        in_shop(
+            &d,
+            &format!("PIPEFLOWS_HOME='{home}' '{bin}' hook one --set input={input}"),
+        );
+    };
+    let count = |text: &str| feed(&d, "plain").iter().filter(|t| *t == text).count();
+    let log = || fs::read_to_string(d.join("log")).unwrap_or_default();
+    // Hooks are only for the projects that it knows.
+    let (code, _, err) = run(&d, &["check", "shop/.pipeflows/one.json"]);
+    assert_eq!(code, 0, "{err}");
+    hook("first");
+    until("its last command runs", || {
+        (log() == "done\n").then_some(())
+    });
+    until("the hook of `ended` waits for nothing", || {
+        (count("A hook started after from a") == 1).then_some(())
+    });
+    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "second"]);
+    assert_eq!(code, 0, "{err}");
+    let in_line = until("it is in line", || {
+        let j = job(&d, id.trim(), "queued");
+        let child = j["child"].as_str().map(String::from);
+        child.filter(|_| j["note"].as_str().unwrap().contains("in use by first"))
+    });
+    hook("third");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count("A hook started one from a"), 1);
+    assert_eq!(count("one started, by one"), 0);
+
+    // One that is cancelled in line has not begun, so its hooks are not pulled.
+    assert_eq!(run(&d, &["cancel", id.trim()]).0, 0);
+    job(&d, &in_line, "cancelled");
+    assert_eq!(count("A hook started after from a"), 1);
+    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "fourth"]);
+    assert_eq!(code, 0, "{err}");
+    job(&d, id.trim(), "queued");
+    assert_eq!(log(), "done\n");
+    fs::write(d.join("go"), "").unwrap();
+    job(&d, id.trim(), "done");
+    until("all is told", || {
+        let is_all = count("A hook started one from a") == 2
+            && count("one started, by one") == 1
+            && count("A hook started after from a") == 3;
+        (is_all && log() == "done\ndone\nstarted\ndone\n").then_some(())
+    });
 }
