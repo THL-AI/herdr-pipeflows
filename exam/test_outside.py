@@ -927,6 +927,18 @@ class Test(unittest.TestCase):
         self.assertEqual((n["usd"], n["priced"], build["usd"], build["written"], build["models"], review["usd"], review["back"], review["whys"][0]["why"]), (6, 1, 4, 400, ["claude-x"], 2, 1, "It blinks"))
         self.assertAlmostEqual(build["share"], 4 / 6)
 
+    def test_the_numbers_are_about_the_newest_jobs(self):
+        f = self.file("p", {**HOOK, "needs": ["input"]},
+                      {"id": "test", "title": "Test", "kind": "check", "needs": ["seen"], "gives": "tested", "run": "[ -e again ] || { touch again; exit 1; }", "back": {"to": "s", "max": 1}})
+        self.serve()
+        for title in "abcd":  # one after the other, so that it is sure which is the newest
+            self.job(self.run_("start", "--file", f, title), "done")
+        def numbers(*last):
+            n = json.loads(self.run_("numbers", "--file", f, *last, "--json"))
+            return n["jobs"], [w["title"] for w in n["steps"][1]["whys"]]
+        self.assertEqual(numbers("--last", 1), (1, ["d"]))
+        self.assertEqual(numbers(), (4, ["d", "c", "b"]))
+
     def test_the_past_comes_in_parts(self):
         f = self.file("p", {**HOOK, "needs": ["input"]})
         self.serve()
