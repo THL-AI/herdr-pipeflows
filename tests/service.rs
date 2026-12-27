@@ -5,6 +5,7 @@ mod help;
 use help::{command, folder, pipeline, run};
 use serde_json::{Value, json};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -34,17 +35,23 @@ fn serve(d: &Path) -> Service {
 
 /// The same, with more variables.
 fn serve_with(d: &Path, more: &[(&str, &Path)]) -> Service {
+    Service(serve_command(d, more).spawn().unwrap())
+}
+
+fn serve_command(d: &Path, more: &[(&str, &Path)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
     command
         .arg("serve")
         .envs(more.iter().copied())
         .env("PIPEFLOWS_HOME", d.join("home"))
         .env("CLAUDECODE", "1")
+        // Or its cards show on the desktop of whoever runs the tests.
+        .env("PIPEFLOWS_QUIET", "1")
         // Or it would look for conversations of the real user.
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("XDG_DATA_HOME")
         .stderr(Stdio::null());
-    Service(command.spawn().unwrap())
+    command
 }
 
 fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
@@ -2218,4 +2225,76 @@ fn a_timer_that_was_changed_stopped_and_deleted() {
     });
     drop(service);
     assert_eq!(pulls(), 2);
+}
+
+/// The exam turns notices off, so it does not see them.
+#[test]
+fn a_new_card_shows_one_notice() {
+    let d = folder("notice");
+    make_repo(&d);
+    let ask = r#"-e "Fine", $(it's) `so`; \\ & <b>?"#;
+    let step = json!({"id": "ok", "title": "OK", "kind": "human", "needs": ["input"], "gives": "yes", "ask": ask});
+    let p = json!({"name": "p", "about": "x", "input": "x", "steps": [step]});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let start = || {
+        let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "x"]);
+        assert_eq!(code, 0, "{err}");
+        job(&d, id.trim(), "waiting");
+        id.trim().to_string()
+    };
+
+    // In the place of the programs of Linux and of macOS. It runs until the test has seen the card, but not forever.
+    let (stand_in, empty) = (d.join("stand-in"), d.join("empty"));
+    let shown = d.join("shown");
+    let script = format!(
+        "#!/bin/bash\ncd '{}'\nprintf '%s\\n' $$ \"$@\" >> shown\nfor i in {{1..300}}; do [ -e seen ] && exit 1; sleep 0.1; done\n",
+        d.display()
+    );
+    for folder in [&stand_in, &empty] {
+        fs::create_dir(folder).unwrap();
+    }
+    for name in ["notify-send", "osascript"] {
+        let file = stand_in.join(name);
+        fs::write(&file, &script).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let usual = std::env::var("PATH").unwrap();
+    let path = format!("{}:{usual}", stand_in.display());
+    let me = d.join("me"); // its folders come first on the PATH
+    let with_stand_in = [("PATH", Path::new(&path)), ("HOME", &me)];
+
+    let mut command = serve_command(&d, &with_stand_in);
+    let service = Service(command.env_remove("PIPEFLOWS_QUIET").spawn().unwrap());
+    start(); // the card is there while the program still runs
+    let ends = format!("\nshop: needs you\n{ask}\n");
+    let text = until("the notice", || {
+        let text = fs::read_to_string(&shown).ok()?;
+        text.ends_with(&ends).then_some(text)
+    });
+    assert_eq!(text.matches("needs you").count(), 1);
+    let pid = text.lines().next().unwrap();
+    fs::write(d.join("seen"), "").unwrap();
+    until("not even a zombie is left", || {
+        let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+        ps.unwrap().stdout.is_empty().then_some(())
+    });
+    start();
+    until("a notice for the second card", || {
+        let text = fs::read_to_string(&shown).unwrap();
+        (text.matches(&ends).count() == 2).then_some(())
+    });
+    drop(service);
+
+    let service = serve_with(&d, &with_stand_in);
+    start();
+    std::thread::sleep(Duration::from_secs(1));
+    let text = fs::read_to_string(&shown).unwrap();
+    assert_eq!(text.matches("needs you").count(), 2, "quiet is quiet");
+    drop(service);
+
+    let mut command = serve_command(&d, &[("PATH", &empty), ("HOME", &me)]);
+    let _service = Service(command.env_remove("PIPEFLOWS_QUIET").spawn().unwrap());
+    let id = start();
+    assert_eq!(run(&d, &["answer", &id, "1", "yes"]).0, 0);
+    job(&d, &id, "done");
 }
