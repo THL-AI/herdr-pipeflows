@@ -426,6 +426,12 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(["THE LED BLINKS" in c["prompt"] for c in self.calls()], [False, False, True, False, False])
 
+    def test_a_step_does_not_begin_with_the_checklist_of_the_one_before(self):
+        id = self.begin(ONLY, REVIEW, answers=[{"say": "[x] one\n[>] two", "sleep": 1}, {"sleep": 3}])
+        working = lambda at: self.until(lambda s: next((j for j in s["jobs"] if j["id"] == id and j["status"] == "working" and j["at"] == at and (at or j["plan"])), None))
+        self.assertEqual(working(0)["plan"], [["x", "one"], [">", "two"]])
+        self.assertEqual(working(1)["plan"], [])
+
     def test_a_long_result_reaches_the_next_step_whole(self):
         plan = "\n".join(f"line {n} of the plan" for n in range(500))
         id = self.begin(ONLY, REVIEW, answers=[{"text": plan}, {}])
