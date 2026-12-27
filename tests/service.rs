@@ -47,6 +47,8 @@ fn serve_command(d: &Path, more: &[(&str, &Path)]) -> Command {
         .env("CLAUDECODE", "1")
         // Or its cards show on the desktop of whoever runs the tests.
         .env("PIPEFLOWS_QUIET", "1")
+        // A login shell that does not say its PATH. On a Mac that of the real one would come before the stand-ins of a test.
+        .env("SHELL", "false")
         // Or it would look for conversations of the real user.
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("XDG_DATA_HOME")
