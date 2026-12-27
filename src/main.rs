@@ -11,6 +11,7 @@ mod herdr;
 mod inbox;
 mod job;
 mod json;
+mod notice;
 mod numbers;
 mod pipeline;
 mod prices;
@@ -18,6 +19,7 @@ mod prompt;
 mod rehearse;
 mod service;
 mod state;
+mod tab;
 mod timers;
 
 use std::io::Write;

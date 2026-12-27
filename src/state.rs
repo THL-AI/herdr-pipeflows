@@ -4,7 +4,7 @@ use crate::command::{last_line, read_ends};
 use crate::job::{Job, Status, now};
 use crate::json::{self, list, text};
 use crate::service::{Control, Running, Settings};
-use crate::{draw, folders, pipeline};
+use crate::{draw, folders, pipeline, tab};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -198,7 +198,7 @@ fn row(
         "graph": draw::graph(&job.steps),
         "tries": job.sent_back(), "loop": job.last_return, "plan": job.plan, "files": job.top(jobs).files,
         "parent": job.parent, "child": child.map(|c| &c.id), "children": job.children,
-        "space": format!("pl-{}", job.root), "terms": terms,
+        "space": tab::space(job), "terms": terms,
         "spent": all.map(spent).collect::<Vec<_>>(),
         "total": rounded(end - job.created, 10), "waited": rounded(job.waited(jobs), 10),
         "results": results,

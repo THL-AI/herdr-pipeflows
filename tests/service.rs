@@ -5,6 +5,7 @@ mod help;
 use help::{command, folder, pipeline, run};
 use serde_json::{Value, json};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -34,17 +35,23 @@ fn serve(d: &Path) -> Service {
 
 /// The same, with more variables.
 fn serve_with(d: &Path, more: &[(&str, &Path)]) -> Service {
+    Service(serve_command(d, more).spawn().unwrap())
+}
+
+fn serve_command(d: &Path, more: &[(&str, &Path)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
     command
         .arg("serve")
         .envs(more.iter().copied())
         .env("PIPEFLOWS_HOME", d.join("home"))
         .env("CLAUDECODE", "1")
+        // Or its cards show on the desktop of whoever runs the tests.
+        .env("PIPEFLOWS_QUIET", "1")
         // Or it would look for conversations of the real user.
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("XDG_DATA_HOME")
         .stderr(Stdio::null());
-    Service(command.spawn().unwrap())
+    command
 }
 
 fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
@@ -1531,6 +1538,71 @@ fn a_command_that_is_cancelled_is_over_first_and_its_log_is_closed() {
     assert!(!is_alive(&agents(&d)[0]));
 }
 
+#[test]
+fn log_and_try_wait_while_herdr_is_away() {
+    let d = folder("away");
+    let _agents = Agents(&d);
+    let _service = serve_agents(&d, json!([]));
+    make_repo(&d);
+    let steps = json!([
+        {"id": "a", "title": "A", "kind": "check", "needs": ["input"], "gives": "a-out", "run": "echo looks"},
+        {"id": "ok", "title": "Ok", "kind": "human", "needs": ["a-out"], "gives": "ok-out", "ask": "Fine?", "try": "sleep 60"},
+    ]);
+    let p = json!({"name": "p", "about": "x", "input": "x", "steps": steps});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "x"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    let space = job(&d, id, "waiting")["space"].clone();
+    let away = |seconds: f64| {
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        let end = now.as_secs_f64() + seconds;
+        fs::write(d.join("lost"), end.to_string()).unwrap();
+    };
+    let open = |what: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
+        command
+            .args([what, id])
+            .env("PIPEFLOWS_HOME", d.join("home"));
+        command.env("FAKE", &d).env("PIPEFLOWS_HC", d.join("hc"));
+        command.env("PIPEFLOWS_APP", "true");
+        command.output().unwrap()
+    };
+
+    for (what, address, tab) in [("log", "t1", "+log"), ("try", "t2", "Try")] {
+        away(2.0);
+        let done = open(what);
+        let err = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{what}: {err}");
+        assert_eq!(done.stdout, format!("{address}\n").as_bytes());
+        let meta = fs::read_to_string(d.join(format!("terms/{address}/meta"))).unwrap();
+        let meta: Value = serde_json::from_str(&meta).unwrap();
+        let space = format!("herdr.space={}", space.as_str().unwrap());
+        let labels = json!([space, format!("herdr.tab=pl-{id}-{tab}")]);
+        assert_eq!(meta["labels"], labels);
+    }
+
+    away(60.0);
+    std::thread::scope(|scope| {
+        for what in ["log", "try"] {
+            scope.spawn(move || {
+                let done = open(what);
+                assert_eq!(done.status.code(), Some(1), "{what}");
+                let err = String::from_utf8_lossy(&done.stderr);
+                assert_eq!(err, "Herdr does not answer. Try again in a moment.\n");
+            });
+        }
+    });
+
+    // The service knows both tabs.
+    away(0.0);
+    assert_eq!(run(&d, &["cancel", id]).0, 0);
+    job(&d, id, "cancelled");
+    until("the tabs are closed", || {
+        (!agents(&d).iter().any(|pid| is_alive(pid))).then_some(())
+    });
+}
+
 /// The texts of the feed with this level, the newest first.
 fn feed(d: &Path, level: &str) -> Vec<String> {
     let text = fs::read_to_string(d.join("home/state.json")).unwrap();
@@ -2153,4 +2225,76 @@ fn a_timer_that_was_changed_stopped_and_deleted() {
     });
     drop(service);
     assert_eq!(pulls(), 2);
+}
+
+/// The exam turns notices off, so it does not see them.
+#[test]
+fn a_new_card_shows_one_notice() {
+    let d = folder("notice");
+    make_repo(&d);
+    let ask = r#"-e "Fine", $(it's) `so`; \\ & <b>?"#;
+    let step = json!({"id": "ok", "title": "OK", "kind": "human", "needs": ["input"], "gives": "yes", "ask": ask});
+    let p = json!({"name": "p", "about": "x", "input": "x", "steps": [step]});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let start = || {
+        let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "x"]);
+        assert_eq!(code, 0, "{err}");
+        job(&d, id.trim(), "waiting");
+        id.trim().to_string()
+    };
+
+    // In the place of the programs of Linux and of macOS. It runs until the test has seen the card, but not forever.
+    let (stand_in, empty) = (d.join("stand-in"), d.join("empty"));
+    let shown = d.join("shown");
+    let script = format!(
+        "#!/bin/bash\ncd '{}'\nprintf '%s\\n' $$ \"$@\" >> shown\nfor i in {{1..300}}; do [ -e seen ] && exit 1; sleep 0.1; done\n",
+        d.display()
+    );
+    for folder in [&stand_in, &empty] {
+        fs::create_dir(folder).unwrap();
+    }
+    for name in ["notify-send", "osascript"] {
+        let file = stand_in.join(name);
+        fs::write(&file, &script).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let usual = std::env::var("PATH").unwrap();
+    let path = format!("{}:{usual}", stand_in.display());
+    let me = d.join("me"); // its folders come first on the PATH
+    let with_stand_in = [("PATH", Path::new(&path)), ("HOME", &me)];
+
+    let mut command = serve_command(&d, &with_stand_in);
+    let service = Service(command.env_remove("PIPEFLOWS_QUIET").spawn().unwrap());
+    start(); // the card is there while the program still runs
+    let ends = format!("\nshop: needs you\n{ask}\n");
+    let text = until("the notice", || {
+        let text = fs::read_to_string(&shown).ok()?;
+        text.ends_with(&ends).then_some(text)
+    });
+    assert_eq!(text.matches("needs you").count(), 1);
+    let pid = text.lines().next().unwrap();
+    fs::write(d.join("seen"), "").unwrap();
+    until("not even a zombie is left", || {
+        let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+        ps.unwrap().stdout.is_empty().then_some(())
+    });
+    start();
+    until("a notice for the second card", || {
+        let text = fs::read_to_string(&shown).unwrap();
+        (text.matches(&ends).count() == 2).then_some(())
+    });
+    drop(service);
+
+    let service = serve_with(&d, &with_stand_in);
+    start();
+    std::thread::sleep(Duration::from_secs(1));
+    let text = fs::read_to_string(&shown).unwrap();
+    assert_eq!(text.matches("needs you").count(), 2, "quiet is quiet");
+    drop(service);
+
+    let mut command = serve_command(&d, &[("PATH", &empty), ("HOME", &me)]);
+    let _service = Service(command.env_remove("PIPEFLOWS_QUIET").spawn().unwrap());
+    let id = start();
+    assert_eq!(run(&d, &["answer", &id, "1", "yes"]).0, 0);
+    job(&d, &id, "done");
 }
