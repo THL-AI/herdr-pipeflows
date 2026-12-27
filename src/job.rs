@@ -421,6 +421,14 @@ impl Job {
                 .is_some_and(|w| w == "else")
     }
 
+    /// Whether a no or a failure has ended it, also by an `else` that leads to the end. For its caller that is no failure.
+    pub fn ends_with_failure(&self) -> bool {
+        // Ways lead only down, and going back forgets what was passed below.
+        let passed = |s: &&Value| self.passed.contains_key(text(s, "id"));
+        let last = self.steps.iter().rfind(passed);
+        self.refused.is_some() || last.is_some_and(|s| self.has_failed(s))
+    }
+
     /// Whether the agent in this tab has got the work of the current run.
     pub fn has_its_work(&self, tab: &Tab) -> bool {
         tab.told == self.ticket

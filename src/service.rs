@@ -1102,7 +1102,7 @@ impl Service {
             _ => ("is finished", "good"),
         };
         self.tell(job, &format!("{} {what}", job.pipeline), level);
-        if status == Status::Done && job.refused.is_none() {
+        if status == Status::Done && !job.ends_with_failure() {
             self.event(job, "done", "done");
         }
         let end = if status == Status::Done {

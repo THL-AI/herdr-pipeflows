@@ -1626,3 +1626,88 @@ fn what_runs_beside_the_work_when_something_goes_back_and_the_service_ends() {
         assert!(state.contains(text), "{text}: {state}");
     }
 }
+
+/// A no or a failure that an `else` leads to the end is no `done`, but the caller goes on. One further up does not count.
+#[test]
+fn done_comes_only_without_a_failure_at_the_end() {
+    let d = folder("done");
+    make_repo(&d);
+    let write = |name: &str, steps: Value| {
+        let on = json!([
+            {"when": "done", "title": "Done", "run": "echo \"$EVENT_PIPELINE\" >> ../done"},
+            {"when": "ended", "title": "Ended", "run": "echo \"$EVENT_PIPELINE $EVENT_TEXT\" >> ../ended"},
+        ]);
+        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps, "on": on});
+        let file = format!("shop/.pipeflows/{name}.json");
+        fs::write(d.join(file), p.to_string()).unwrap();
+    };
+    let ask = json!({"id": "ask", "title": "Ask", "kind": "human", "needs": ["input"], "gives": "ask-out", "ask": "Release it?", "else": "end"});
+    write("no", json!([ask]));
+    write(
+        "failed",
+        json!([step("a", json!({"run": "false", "else": "end"}))]),
+    );
+    write("bad", json!([step("a", json!({"run": "false"}))]));
+    write(
+        "failed-call",
+        json!([
+            call("bad", json!({"else": "end", "next": "z"})),
+            step("z", json!({}))
+        ]),
+    );
+    write(
+        "later",
+        json!([
+            step("a", json!({"run": "false", "else": "z", "next": "z"})),
+            step("z", json!({}))
+        ]),
+    );
+    write("caller", json!([call("no", json!({}))]));
+    // Here `else` is the name of a case.
+    write(
+        "case",
+        json!([
+            {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "run": "echo else", "to": {"else": "end", "z": "z"}},
+            step("z", json!({}))
+        ]),
+    );
+
+    let _service = serve(&d);
+    let lines = |file: &str| {
+        let text = fs::read_to_string(d.join(file)).unwrap_or_default();
+        text.lines().map(String::from).collect::<Vec<_>>()
+    };
+    for (name, ended, done) in [
+        ("no", &["no"][..], &[][..]),
+        ("failed", &["failed"], &[]),
+        ("failed-call", &["bad", "failed-call"], &[]),
+        ("later", &["later"], &["later"]),
+        ("caller", &["no", "caller"], &["caller"]),
+        ("case", &["case"], &["case"]),
+    ] {
+        for file in ["done", "ended"] {
+            fs::write(d.join(file), "").unwrap();
+        }
+        let file = format!("shop/.pipeflows/{name}.json");
+        let (code, id, err) = run(&d, &["start", "--file", &file, "it"]);
+        assert_eq!(code, 0, "{err}");
+        if ["no", "caller"].contains(&name) {
+            let card = until("the user is asked", || {
+                let text = fs::read_to_string(d.join("home/state.json")).ok()?;
+                let state: Value = serde_json::from_str(&text).unwrap();
+                state["cards"].get(0).cloned()
+            });
+            let of = card["job"].as_str().unwrap();
+            let (code, _, err) = run(&d, &["answer", of, &card["id"].to_string(), "no"]);
+            assert_eq!(code, 0, "{err}");
+        }
+        job(&d, id.trim(), "done");
+        // They run one after the other, so with the last `ended` each `done` has run.
+        until("all have ended", || {
+            (lines("ended").len() >= ended.len()).then_some(())
+        });
+        let ended: Vec<_> = ended.iter().map(|n| format!("{n} done")).collect();
+        assert_eq!(lines("ended"), ended, "{name}");
+        assert_eq!(lines("done"), done, "{name}");
+    }
+}
