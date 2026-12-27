@@ -218,6 +218,23 @@ fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
     Ok(BY_HAND.ask(folder, args)?)
 }
 
+/// The default branch of the remote. A real job asks the remote when `origin/HEAD` leads to nothing, but that writes into the repo.
+fn default_branch(own: &Path) -> Result<String, String> {
+    const HEAD: &str = "refs/remotes/origin/HEAD";
+    let known = git(own, &["rev-parse", "-q", "--verify", HEAD])
+        .and_then(|_| git(own, &["symbolic-ref", "-q", HEAD]));
+    match known
+        .as_deref()
+        .map(|b| b.strip_prefix("refs/remotes/origin/"))
+    {
+        Ok(Some(branch)) => Ok(branch.into()),
+        _ => Err(format!(
+            "The default branch of the remote is not known in {}: run `git remote set-head origin --auto` there and try again",
+            own.display()
+        )),
+    }
+}
+
 /// `new`: the copy. The folder of the user is only read.
 pub fn new(file: &Path, case: &str) -> Result<String, String> {
     let file = folders::whole(file)?;
@@ -229,6 +246,12 @@ pub fn new(file: &Path, case: &str) -> Result<String, String> {
             "The name of a case has small letters, digits and dashes, and is not `answers`".into(),
         );
     }
+    let has_remote = git(own, &["remote", "get-url", "origin"]).is_ok();
+    let main = if has_remote {
+        default_branch(own)?
+    } else {
+        git(own, &["branch", "--show-current"])?
+    };
     let all = cases(&project, &file);
     shielded_path(&all.join(case).join("bin"))?;
     fs::create_dir_all(all.join("answers")).map_err(wrong(&all))?;
@@ -242,16 +265,6 @@ pub fn new(file: &Path, case: &str) -> Result<String, String> {
     let (remote, repo) = (folder.join("remote.git"), folder.join("repo"));
 
     // The remote is what the user's repo knows of its own one, or its branches when it has none.
-    let has_remote = git(own, &["remote", "get-url", "origin"]).is_ok();
-    let default = git(own, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).ok();
-    let default = default.filter(|_| has_remote).and_then(|d| {
-        d.strip_prefix("refs/remotes/origin/")
-            .map(ToString::to_string)
-    });
-    let main = match default {
-        Some(branch) => branch,
-        None => git(own, &["branch", "--show-current"])?,
-    };
     let main = if main.is_empty() { "main" } else { &main };
     git(&remote, &["init", "-q", "--bare", "-b", main])?;
     let own_path = own.display().to_string();

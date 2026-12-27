@@ -174,13 +174,53 @@ fn a_git_that_points_to_the_project_does_no_harm() {
     pointed(&["push", &d, "main", "b.txt", "by others"]);
 }
 
+/// A real job then asks the remote. We refuse, as we only read the folder of the user.
+#[test]
+fn a_default_branch_that_is_not_known_is_not_guessed() {
+    let shop = Shop::new("unknown");
+    shop.write(&[run("ls; git log --format=%s origin/HEAD")], json!({}));
+    let file = shop.file().display().to_string();
+    let d = shop.case("normal");
+    let mend = "git remote set-head origin --auto";
+    let look = "git for-each-ref; cat .git/config";
+    let refused = || {
+        let before = shop.sh(look, "shop");
+        let (code, out) = shop.run(&["new", &file, "normal"]);
+        assert_eq!(code, 1, "{out}");
+        has(&out, &["default branch", mend]);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert_eq!(shop.sh(look, "shop"), before);
+        assert!(d.join("case.json").exists(), "the old copy is still there");
+    };
+    shop.sh(
+        "git remote set-head origin --delete; git checkout -q -b feat; echo b > b.txt; git add b.txt; git commit -qm feat",
+        "shop",
+    );
+    refused();
+    shop.sh("git push -q origin feat", "shop");
+    refused();
+    // It leads to a branch that is gone.
+    shop.sh(
+        "git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone",
+        "shop",
+    );
+    refused();
+
+    shop.sh(mend, "shop");
+    let out = shop.step(&shop.case("normal"), "s1", &["ticket=1"]);
+    assert!(out.starts_with("a.txt\ni\n-- exit code 0"), "{out}");
+}
+
 #[test]
 fn a_project_without_a_remote() {
     let shop = Shop::new("alone");
-    shop.sh("git remote remove origin", "shop");
+    shop.sh(
+        "git remote remove origin; git checkout -q -b feat; git commit -q --allow-empty -m feat",
+        "shop",
+    );
     shop.write(&[run("git remote; git log --format=%s")], json!({}));
     let out = shop.step(&shop.case("normal"), "s1", &["ticket=1"]);
-    assert!(out.starts_with("i\n-- exit code 0"), "{out}");
+    assert!(out.starts_with("feat\ni\n-- exit code 0"), "{out}");
 }
 
 #[test]
