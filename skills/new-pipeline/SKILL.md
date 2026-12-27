@@ -15,7 +15,7 @@ Read what the repo already answers: README, CLAUDE.md, docs, test and build comm
 
 Existing pipelines are also building blocks. If a part of the new work is what one of them does, call it, and do not write it again.
 
-If the user is changing a pipeline, start from its file, and from what it takes: `~/.local/share/pipeflows/pipeflows numbers --file <file>` shows time, price and returns of each step. Use it when it speaks for or against a change. The check says which others call it: tell the user before you change what it takes or gives back.
+If the user is changing a pipeline, start from its file, and from what it takes: `~/.local/share/pipeflows/pipeflows numbers --file <file> --json` shows time, price and returns of each step. Use it when it speaks for or against a change. The check says which others call it: tell the user before you change what it takes or gives back.
 
 ## 2. Ask
 
