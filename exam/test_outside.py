@@ -348,6 +348,15 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(len(self.calls()), 5, "the check alone is repeated")
 
+    def test_a_no_starts_the_counts_anew(self):
+        step = lambda id, needs, **kw: {**HOOK, "id": id, "title": id.title(), "needs": [needs], "gives": id + "-out", **kw}
+        id = self.begin(step("work", "input", run='echo x >> "$FAKE/work"'),
+                        step("test", "work-out", run='case $(grep -c x "$FAKE/work") in 1|3) exit 1;; esac', back={"to": "work", "max": 1}),
+                        {**OK, "needs": ["test-out"], "back": {"to": "work", "max": 1}})
+        for choice in ("no", "no", "yes"):  # more often than `max`, and the test fails once more after the first
+            self.pick(id, choice, kind="ok")
+        self.assertEqual(self.job(id, "done")["tries"], {"test": 2, "ok": 2})
+
     def test_a_question_can_be_answered_in_the_tab(self):
         id = self.begin(ONLY, answers=[{"outcome": "ask", "summary": "Which one?"}])
         old = self.card(id)
@@ -404,6 +413,13 @@ class Test(unittest.TestCase):
         id = self.begin({**HOOK, "needs": ["input"], "run": "echo begins; sleep 50"}, answers=[])
         self.assertEqual(self.card(id)["kind"], "stuck")
         self.assertEqual([r["outcome"] for r in self.job(id, "waiting")["results"]], ["error", "error"])
+
+    def test_what_a_command_leaves_running_ends_with_it(self):
+        id = self.begin({**HOOK, "needs": ["input"], "run": '(sleep 4; touch "$FAKE/late") > /dev/null 2>&1 & echo $! > "$FAKE/left"'})
+        self.job(id, "done")
+        self.assertTrue((self.d / "left").exists())
+        time.sleep(5)
+        self.assertFalse((self.d / "late").exists())
 
     def test_the_limit_is_not_a_failure(self):
         self.settings(limitMinutes=0.05)
@@ -520,6 +536,13 @@ class Test(unittest.TestCase):
             subprocess.run(f"echo {round} > a.txt; git commit -qam x; git push -q origin main", shell=True, check=True, cwd=self.d / "other", env=self.env)
             for id in [self.run_("start", "--file", f, i) for i in "abcdef"]:
                 self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["done"])
+        subprocess.run("echo four > a.txt; git commit -qam x; git push -q origin main", shell=True, check=True, cwd=self.d / "other", env=self.env)
+        lock = self.repo / ".git/refs/remotes/origin/main.lock"  # as git does while it fetches
+        lock.touch()
+        id = self.run_("start", "--file", f, "x")
+        time.sleep(1.5)
+        lock.unlink()
+        self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["done"], "it waits for the other one")
 
     def test_unseen(self):
         f = self.file("p", ONLY)
@@ -623,7 +646,7 @@ class Test(unittest.TestCase):
 
     def line_up(self, run, n, **more):
         self.settings(maxParallel=3)
-        self.file("sub", {**HOOK, "run": run}, single=True, on=[{"when": "ended", "title": "Down", "run": "sleep 0.3; echo down >> \"$FAKE/log\""}], **self.N)
+        self.file("sub", {**HOOK, "run": run}, single=True, on=[{"when": "ended", "title": "Down", "run": "sleep 1.5; echo down >> \"$FAKE/log\""}], **self.N)
         f = self.file("p", self.CALL)
         self.serve()
         return [self.run_("start", "--file", f, f"job {i}") for i in range(n)]
