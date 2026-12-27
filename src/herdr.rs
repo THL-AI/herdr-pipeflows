@@ -169,7 +169,7 @@ fn kill(address: &str) -> Result<(), Trouble> {
 }
 
 /// Asks again for some seconds while Herdr is away, as when it starts again.
-fn again(ask: impl Fn() -> Result<(), Trouble>) -> Result<(), Trouble> {
+pub fn again<T>(ask: impl Fn() -> Result<T, Trouble>) -> Result<T, Trouble> {
     let began = Instant::now();
     loop {
         match ask() {
