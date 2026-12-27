@@ -3,6 +3,7 @@ mod card;
 mod check;
 mod command;
 mod copy;
+mod doctor;
 mod draw;
 mod folders;
 mod herdr;
@@ -28,6 +29,7 @@ pipeflows wake                 starts the service, or starts it again
 pipeflows start --file FILE [--from STEP] [--set NAME=TEXT]... [TEXT]
                                begins a job and prints its id; TEXT is the first input, and after -- it may begin with a dash
 pipeflows status               what the service does, for people
+pipeflows doctor               whether all is there that the jobs need, and Herdr does what we ask of it
 pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
 pipeflows answer JOB CARD CHOICE [NOTE]
                                answers a card
@@ -63,6 +65,7 @@ fn main() -> ExitCode {
             None => return wrong_usage(),
         },
         ["status"] => state::status(),
+        ["doctor"] => doctor::doctor(),
         ["past", project, n] => match n.parse() {
             Ok(n) => state::past(project, n),
             Err(_) => return wrong_usage(),
