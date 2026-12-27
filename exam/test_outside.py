@@ -644,6 +644,15 @@ class Test(unittest.TestCase):
         prompt = self.calls()[0]["prompt"]
         self.assertEqual(("SECOND" in prompt, "FIRST" in prompt), (True, False), "without `gives` it is the result of the last step")
 
+    def test_agents_of_a_called_pipeline_get_the_tmpdir_of_the_job(self):
+        make = lambda name: {"sh": f"mktemp -d \"$TMPDIR/x.XXXXXX\" > \"$FAKE/{name}\""}  # on a Mac `mktemp -d` alone does not look at TMPDIR
+        self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
+        self.job(self.begin(ONLY, self.CALL, answers=[make("tmp-a"), make("tmp-b")]), "done")
+        a, b = [(self.d / name).read_text().strip() for name in ("tmp-a", "tmp-b")]
+        self.assertTrue(a and b, "each agent could make a folder there")
+        self.assertEqual(Path(a).parent, Path(b).parent)
+        self.assertEqual([Path(x).exists() for x in (a, b)], [False, False], "they go with the job")
+
     def test_a_restart_inside_a_called_pipeline(self):
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
         id = self.begin(self.CALL, self.LAST, answers=[{"sleep": 2, "text": "FROM BELOW"}, {}])
