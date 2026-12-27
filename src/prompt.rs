@@ -2,7 +2,7 @@
 
 use crate::folders;
 use crate::job::Job;
-use crate::json::{text, texts};
+use crate::json::{pairs, text, texts};
 
 const COMMON: &str = "\
 You are one step of a pipeline that turns the user's request into a result. You work in a tab of their Herdr window. They may look in or write to you at any time, but usually nobody watches, so do not wait for an answer in the middle of the work.
@@ -24,6 +24,9 @@ const ABOUT: &str = "\
 
 const TALK: &str = "\
 This step is a conversation with the user, in this tab. Begin it now. When you have both agreed on the result, show it and ask whether to hand it in. Hand it in only after a yes; that yes also approves it.";
+
+/// For a route that does not say how to choose.
+const CHOOSE: &str = "Decide which case this is. The result is the reason.";
 
 /// The command that agents are told.
 pub fn command() -> String {
@@ -49,11 +52,21 @@ PLAN"
 fn hand_in(job: &Job, knows_about: bool) -> String {
     let (me, id, ticket) = (command(), &job.id, job.ticket);
     let about = if knows_about { "" } else { ABOUT };
+    let cases = pairs(&job.steps[job.at], "to");
+    let cases: Vec<&str> = cases.into_iter().map(|(case, _)| case).collect();
+    let (mut case, mut which) = (String::new(), String::new());
+    if !cases.is_empty() {
+        case = format!(" --case '{}'", cases.join(" | "));
+        which = format!(
+            "\n\nYour step chooses how the job goes on. `--case` is exactly one of these lines:\n\n{}",
+            cases.join("\n")
+        );
+    }
     format!(
         "\
 The step is over only when you hand in its result. Then stop.
 
-{me} hand-in {id} {ticket} done 'one plain sentence, at most 100 characters' <<'RESULT'
+{me} hand-in {id} {ticket} done 'one plain sentence, at most 100 characters'{case} <<'RESULT'
 the result this step has to give
 {about}--- for the user ---
 **New**
@@ -62,7 +75,7 @@ the result this step has to give
 - what was really tried, and what came out
 **Not checked**
 - what nobody has tried, what may surprise, what to look at by hand
-RESULT
+RESULT{which}
 
 The part for the user is what they decide by, often on a phone and hours later: they have forgotten the details and see neither the code nor this tab. Short plain sentences, at most 10 bullets, no hashes, file names or names from the code. Leave out a heading with nothing under it, and the whole part if it would help nobody to decide.
 
@@ -111,7 +124,10 @@ pub fn work(job: &Job, knows_work: bool, knows_about: bool) -> String {
     let (title, gives) = (text(step, "title"), text(step, "gives"));
     let mut parts = vec![
         COMMON.to_string(),
-        format!("# Your step: {title}\n\n{}", text(step, "do")),
+        format!(
+            "# Your step: {title}\n\n{}",
+            step["do"].as_str().unwrap_or(CHOOSE)
+        ),
     ];
     if let Some(skill) = step["skill"].as_str() {
         parts.push(format!("Use the skill `{skill}` for it."));

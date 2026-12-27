@@ -49,6 +49,9 @@ pub struct Job {
     pub from: usize,
     /// The inputs, and what the steps gave: name -> text.
     pub results: BTreeMap<String, String>,
+    /// Name of a result -> id of the step that gave it, as several may give the same. What came with the start has none.
+    #[serde(default)]
+    pub givers: BTreeMap<String, String>,
     /// What agents wrote for the user about their results: name of the result -> text.
     pub briefs: BTreeMap<String, String>,
     /// What the whole job is about, in the words of an agent. Only the job that the user started has it.
@@ -82,8 +85,8 @@ pub struct Job {
     pub returns: Vec<Value>,
     /// The last of these, as the state shows it.
     pub last_return: Option<Value>,
-    /// Why it ends without doing its work: the user has cancelled it, or said no at its end.
-    pub refused: Option<String>,
+    /// Why it ends without doing its work. While it is not over: the user has cancelled it.
+    pub refused: Option<Refusal>,
     /// When the current run began, and how long that has waited for the user.
     pub begun: f64,
     pub held: f64,
@@ -96,6 +99,15 @@ pub struct Job {
     pub card: Option<Value>,
     pub created: f64,
     pub since: f64,
+}
+
+/// Why a job has not done its work: the user has cancelled it or said no, or a step has failed. Its caller has to deal with that.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub why: String,
+    /// The same in a few words.
+    pub short: String,
+    pub by_user: bool,
 }
 
 /// One run of a step that is over.
@@ -216,6 +228,8 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     job.parent = Some(caller.id.clone());
     job.root = caller.root.clone();
     job.mcp &= caller.mcp;
+    // Its first step has to know why the work is done once more.
+    job.feedback = caller.feedback.clone();
     let own = std::mem::replace(&mut job.setups, caller.setups.clone());
     for setup in own {
         if !job.setups.contains(&setup) {
@@ -266,6 +280,7 @@ fn new(
         briefs: BTreeMap::new(),
         about: String::new(),
         files: String::new(),
+        givers: BTreeMap::new(),
         passed: BTreeMap::new(),
         runs: vec![],
         agent: p["agent"].as_str().unwrap_or("claude").into(),
@@ -333,8 +348,24 @@ impl Job {
         (self.status == Status::Calling).then(|| jobs.get(&self.id_of_child()))?
     }
 
+    /// The same, when it is not over.
+    pub fn open_child<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
+        self.child(jobs).filter(|c| !c.is_over())
+    }
+
     pub fn caller<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
         jobs.get(self.parent.as_ref()?)
+    }
+
+    /// The nearest of those that called it whose step has a way for a failure: `back` or `else`.
+    /// None: a failure here that has no way of its own is for the user.
+    pub fn way_above<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
+        let caller = self.caller(jobs)?;
+        let step = &caller.steps[caller.at];
+        if has(step, "back") || has(step, "else") {
+            return Some(caller);
+        }
+        caller.way_above(jobs)
     }
 
     /// The job that the user started: this one, or the first of those that called.
@@ -352,12 +383,54 @@ impl Job {
 
     /// Whether an agent does its step, and not a command.
     pub fn is_by_agent(&self) -> bool {
-        self.steps[self.at]["kind"] == "agent"
+        pipeline::is_by_agent(&self.steps[self.at])
+    }
+
+    /// Whether this step has failed and the job went on, or ended, all the same.
+    pub fn has_failed(&self, step: &Value) -> bool {
+        // A case of a route may be called `else` too.
+        step["kind"] != "route"
+            && self
+                .passed
+                .get(text(step, "id"))
+                .is_some_and(|w| w == "else")
     }
 
     /// Whether the agent in this tab has got the work of the current run.
     pub fn has_its_work(&self, tab: &Tab) -> bool {
         tab.told == self.ticket
+    }
+
+    /// Whether an agent has got the work of its step. It may have handed in already.
+    pub fn is_at_work(&self) -> bool {
+        let tab = self.tabs.get(text(&self.steps[self.at], "id"));
+        self.is_by_agent() && tab.is_some_and(|t| self.has_its_work(t))
+    }
+
+    /// Takes away the results of the steps after the one with this index, and what the user would read about them.
+    /// A step that has not run may give the same name as an earlier one, whose result stays.
+    pub fn forget_after(&mut self, to: usize) {
+        let failed = text(&self.steps[self.at], "gives");
+        let (before, after) = self.steps.split_at(to + 1);
+        let gives = |steps: &[Value], name: &str| steps.iter().any(|s| text(s, "gives") == name);
+        self.results.retain(|name, _| match self.givers.get(name) {
+            Some(id) => before.iter().any(|s| text(s, "id") == id),
+            None => gives(before, name) || !gives(after, name),
+        });
+        // The step that sends back may have written about its failure, under a name that an earlier one gives too.
+        self.briefs
+            .retain(|name, _| name != failed && self.results.contains_key(name));
+    }
+
+    /// Keeps what an agent wrote for the user about the result of its step. An empty one takes the old one away,
+    /// which would be about the result before this one.
+    pub fn set_brief(&mut self, brief: String) {
+        let gives = text(&self.steps[self.at], "gives").to_string();
+        if brief.is_empty() || gives.is_empty() {
+            self.briefs.remove(&gives);
+        } else {
+            self.briefs.insert(gives, brief);
+        }
     }
 
     /// Whether somebody still waits for what the agent with this ticket has to say.
@@ -408,18 +481,26 @@ impl Job {
 
     /// The names of the results that a caller gets back.
     pub fn gives_back(&self) -> Vec<&str> {
+        if self.refused.as_ref().is_some_and(|r| !r.by_user) {
+            return vec![]; // why it failed says it all
+        }
         let mut gives: Vec<&str> = self.gives.iter().map(String::as_str).collect();
         if gives.is_empty() {
             let passed = |s: &&Value| self.passed.contains_key(text(s, "id"));
-            let last = self.steps.iter().rfind(passed);
-            gives.extend(last.map(|s| text(s, "gives")));
+            let passed = self.steps.iter().filter(passed);
+            // A route may give nothing.
+            gives.extend(passed.map(|s| text(s, "gives")).rfind(|g| !g.is_empty()));
         }
         gives
     }
 
     /// What a caller gets back.
     pub fn answer(&self) -> String {
-        let mut out = format!("The pipeline `{}` is done.", self.pipeline);
+        let end = match &self.refused {
+            None => "is done.".into(),
+            Some(r) => format!("did not finish its work. {}", r.why),
+        };
+        let mut out = format!("The pipeline `{}` {end}", self.pipeline);
         for name in self.gives_back() {
             if let Some(result) = self.results.get(name) {
                 out += &format!("\n\n## {name}\n\n{result}");
@@ -478,18 +559,6 @@ fn not_yet(p: &Value, file: &Path, from: usize) -> Option<String> {
         first = to;
     }
     for s in &steps[first..] {
-        if s["kind"] == "route" {
-            return Some("steps of the kind route".into());
-        }
-        if has(s, "next") {
-            return Some("steps with `next`".into());
-        }
-        if s["kind"] == "pipeline" && has(s, "back") {
-            return Some("steps that call a pipeline and have `back`".into());
-        }
-        if has(s, "else") && s["else"] != pipeline::END {
-            return Some("steps with an `else` that is not `end`".into());
-        }
         if s["kind"] == "pipeline" {
             let file = called(file, s);
             // Whether it can be read at all, the check of the caller has said.

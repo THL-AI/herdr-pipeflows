@@ -4,7 +4,7 @@
 use crate::command::as_text;
 use crate::herdr::{self, Trouble};
 use crate::job::{Job, now};
-use crate::json::{self, list, text};
+use crate::json::{self, list, pairs, text};
 use crate::{agent, folders, state};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -122,9 +122,10 @@ pub fn try_it(id: &str) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// The input of an agent for the step that it works on.
-fn from_agent(id: &str, ticket: u64) -> Result<String, String> {
-    if !the_job(id)?.takes(ticket) {
+/// The input of an agent for the step that it works on, and its job.
+fn from_agent(id: &str, ticket: u64) -> Result<(Job, String), String> {
+    let job = the_job(id)?;
+    if !job.takes(ticket) {
         return Err("This step is over. Stop here.".into());
     }
     let mut input = vec![];
@@ -134,21 +135,36 @@ fn from_agent(id: &str, ticket: u64) -> Result<String, String> {
     if input.is_empty() {
         return Err("The input is empty.".into());
     }
-    Ok(input)
+    Ok((job, input))
 }
 
-/// `pipeflows hand-in`.
-pub fn hand_in(id: &str, ticket: u64, outcome: &str, summary: &str) -> Result<String, String> {
-    let text = from_agent(id, ticket)?;
+/// `pipeflows hand-in`. `case`: which way a route takes, or "".
+pub fn hand_in(
+    id: &str,
+    ticket: u64,
+    outcome: &str,
+    summary: &str,
+    case: &str,
+) -> Result<String, String> {
+    let (job, text) = from_agent(id, ticket)?;
+    let step = &job.steps[job.at];
+    let mut way = "";
+    if step["kind"] == "route" && outcome == "done" {
+        let cases: Vec<&str> = pairs(step, "to").iter().map(|(case, _)| *case).collect();
+        if !cases.contains(&case) {
+            return Err(format!("--case must be one of: {}", cases.join(", ")));
+        }
+        way = case;
+    }
     send(
-        &json!({"cmd": "hand-in", "job": id, "ticket": ticket, "outcome": outcome, "summary": summary, "text": text}),
+        &json!({"cmd": "hand-in", "job": id, "ticket": ticket, "outcome": outcome, "way": way, "summary": summary, "text": text}),
     )?;
     Ok("Handed in. Stop here.".into())
 }
 
 /// `pipeflows plan`.
 pub fn plan(id: &str, ticket: u64) -> Result<String, String> {
-    let plan = checklist(&from_agent(id, ticket)?);
+    let plan = checklist(&from_agent(id, ticket)?.1);
     if plan.len() < 2 {
         return Err("Write at least two lines like: [ ] item".into());
     }

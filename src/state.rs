@@ -4,7 +4,7 @@ use crate::command::{last_line, read_ends};
 use crate::job::{Job, Status, now};
 use crate::json::{self, list, text};
 use crate::service::{Control, Running, Settings};
-use crate::{draw, folders};
+use crate::{draw, folders, pipeline};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -94,10 +94,10 @@ fn row(
     running: &HashMap<String, Running>,
     control: &Control,
 ) -> Value {
-    let child = job.child(jobs).filter(|c| !c.is_over());
+    let child = job.open_child(jobs);
     // A job that has called another one shows what is going on there.
     let mut deepest = job;
-    while let Some(child) = deepest.child(jobs).filter(|c| !c.is_over()) {
+    while let Some(child) = deepest.open_child(jobs) {
         deepest = child;
     }
     let status = match deepest.status {
@@ -115,8 +115,11 @@ fn row(
             .and_then(|r| doing(deepest, r))
             .unwrap_or(format!("{title} has started")),
         Status::Waiting => text(&json!(deepest.card), "ask").into(),
-        Status::Done if job.refused.is_some() => "finished: you said no".into(),
-        Status::Done => "finished".into(),
+        Status::Done => match &job.refused {
+            None => "finished".into(),
+            Some(r) if r.by_user => "finished: you said no".into(),
+            Some(_) => "finished: it failed".into(),
+        },
         Status::Cancelled => "cancelled".into(),
     };
     let shown = if control.stopped && status == Status::Queued {
@@ -127,15 +130,15 @@ fn row(
     if child.is_some() {
         note = format!("{} · {note}", deepest.pipeline);
     }
-    let way = |i: usize| job.passed.get(text(&job.steps[i], "id"));
+    let is_passed = |i: usize| job.passed.contains_key(text(&job.steps[i], "id"));
     let state = |i: usize| match status {
-        _ if i < job.from => "skipped",
-        _ if way(i).is_some_and(|w| w == "else") => "failed",
-        _ if way(i).is_some() => "done",
+        _ if job.has_failed(&job.steps[i]) => "failed",
+        _ if is_passed(i) => "done",
         Status::Queued if i == job.at => "next",
         Status::Waiting if i == job.at => "wait",
         Status::Working | Status::Calling if i == job.at => "run",
         Status::Cancelled if i == job.at => "cancelled",
+        _ if i < job.from => "skipped",
         _ if job.tries.contains_key(text(&job.steps[i], "id")) => "back",
         _ => "",
     };
@@ -163,8 +166,6 @@ fn row(
         .map(|r| json!({"step": title_of(&r.step), "outcome": r.outcome, "text": r.summary}))
         .collect();
     let all = 0..job.steps.len();
-    // Only a failure, a no and a cancel leave steps out, and nobody knows of one before it comes.
-    let goes = |i: usize| !job.is_over() || i < job.from || way(i).is_some() || i == job.at;
     // The tabs are closed when the job is over that the user started.
     let has_tabs = jobs.get(&job.root).is_some_and(|root| !root.is_over());
     let address = |s: &Value| job.tabs.get(text(s, "id")).map(|t| t.address.as_str());
@@ -185,7 +186,7 @@ fn row(
         "at": at, "from": job.from,
         "states": all.clone().map(state).collect::<Vec<_>>(),
         "passed": job.passed,
-        "line": all.clone().filter(|i| goes(*i)).collect::<Vec<_>>(),
+        "line": line(job),
         "graph": draw::graph(&job.steps),
         "tries": job.tries, "loop": job.last_return, "plan": job.plan, "files": job.top(jobs).files,
         "parent": job.parent, "child": child.map(|c| &c.id), "children": job.children,
@@ -194,6 +195,44 @@ fn row(
         "total": rounded(end - job.created, 10), "waited": rounded(job.waited(jobs), 10),
         "results": results,
     })
+}
+
+/// The job as one row: indexes of the steps it went through and will surely go through. What a route has not decided is a text.
+fn line(job: &Job) -> Vec<Value> {
+    let steps = &job.steps;
+    // One that was started in the middle may have gone back to before that.
+    let been = |i: &usize| *i < job.from || job.passed.contains_key(text(&steps[*i], "id"));
+    let been = (0..steps.len()).filter(been);
+    if job.is_over() {
+        let mut out: Vec<usize> = been.collect();
+        if job.at < steps.len() && !out.contains(&job.at) {
+            out.push(job.at); // where it was cancelled, or got its last no
+            out.sort_unstable();
+        }
+        return out.into_iter().map(|i| json!(i)).collect();
+    }
+    let mut out: Vec<Value> = been.filter(|i| *i < job.at).map(|i| json!(i)).collect();
+    let ahead = pipeline::certain(steps, job.at);
+    for i in &ahead {
+        out.push(json!(i));
+        if steps[*i]["kind"] != "route" {
+            continue;
+        }
+        let mut open: Vec<&str> = vec![];
+        for (_, to) in pipeline::ways(steps, *i) {
+            let to = steps.iter().position(|s| s["id"] == to);
+            if let Some(to) = to.filter(|to| !ahead.contains(to)) {
+                let title = text(&steps[to], "title");
+                if !open.contains(&title) {
+                    open.push(title);
+                }
+            }
+        }
+        if !open.is_empty() {
+            out.push(json!(open.join(" / ")));
+        }
+    }
+    out
 }
 
 /// What goes on in a step that runs: where the agent is in its checklist, its last words, or what the command printed last.

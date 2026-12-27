@@ -45,8 +45,8 @@ pipeflows check FILE           what is wrong in a pipeline file or a timers.json
 pipeflows rehearse ...         tries the commands of a pipeline on a copy of the project; alone it says how
 pipeflows list                 every pipeline of every known project, as JSON
 pipeflows unseen --file FILE   what is in the folder of the user and a new job would not see, as JSON
-pipeflows hand-in JOB TICKET done|failed|ask SUMMARY
-                               for agents: ends the step, with its result as input
+pipeflows hand-in JOB TICKET done|failed|ask SUMMARY [--case CASE]
+                               for agents: ends the step, with its result as input; a route needs the case
 pipeflows plan JOB TICKET      for agents: shows the checklist in the input";
 
 /// The exit codes are those of INTERFACE.md: 0 done, 1 refused, 2 wrong usage.
@@ -91,9 +91,11 @@ fn main() -> ExitCode {
             ticket,
             outcome @ ("done" | "failed" | "ask"),
             summary,
-        ] => match ticket.parse() {
-            Ok(ticket) => inbox::hand_in(job, ticket, outcome, summary),
-            Err(_) => return wrong_usage(),
+            ref case @ ..,
+        ] => match (ticket.parse(), case) {
+            (Ok(ticket), []) => inbox::hand_in(job, ticket, outcome, summary, ""),
+            (Ok(ticket), ["--case", case]) => inbox::hand_in(job, ticket, outcome, summary, case),
+            _ => return wrong_usage(),
         },
         ["plan", job, ticket] => match ticket.parse() {
             Ok(ticket) => inbox::plan(job, ticket),

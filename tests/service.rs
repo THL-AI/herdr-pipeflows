@@ -277,11 +277,12 @@ fn a_start_in_the_middle_and_what_start_refuses() {
         let args = [&["start", "--file", file], args].concat();
         assert_eq!(run(&d, &args).0, code, "{args:?}");
     }
-    let next = json!({"kind": "agent", "needs": ["input"], "do": "x", "next": "end"});
-    fs::write(d.join(file), pipeline("p", next)).unwrap();
+    let mut single: Value = serde_json::from_str(&pipeline("p", command("true"))).unwrap();
+    single["single"] = json!(true);
+    fs::write(d.join(file), single.to_string()).unwrap();
     let (code, _, err) = run(&d, &["start", "--file", file, "x"]);
     assert_eq!(
-        (code, err.contains("steps with `next`")),
+        (code, err.contains("a pipeline with `single`")),
         (1, true),
         "{err}"
     );
@@ -692,8 +693,221 @@ fn a_called_pipeline_works_in_the_copy_of_its_caller() {
     assert_eq!(card["work"], format!("{home}/work/{id}"));
     let brief = card["brief"].as_str().unwrap();
     let cancel =
-        "- **Cancel inner**: inner ends here, and you are asked whether to start “Sub” again";
+        "- **Cancel inner**: inner ends here, and you are asked whether to go on without “Sub”";
     assert!(brief.ends_with(cancel), "{brief}");
+}
+
+/// Writes pipelines with one input into the project, and starts the first of them.
+fn start_first(d: &Path, pipelines: &[(&str, Value)]) -> String {
+    if !d.join("shop/.git").exists() {
+        make_repo(d);
+    }
+    for (name, steps) in pipelines {
+        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps});
+        let file = d.join(format!("shop/.pipeflows/{name}.json"));
+        fs::write(file, p.to_string()).unwrap();
+    }
+    let file = format!("shop/.pipeflows/{}.json", pipelines[0].0);
+    let (code, out, err) = run(d, &["start", "--file", &file, "it"]);
+    assert_eq!(code, 0, "{err}");
+    out.trim().into()
+}
+
+/// A step that needs the input, with what else it has.
+fn step(id: &str, more: Value) -> Value {
+    let mut step = json!({"id": id, "title": id, "kind": "check", "needs": ["input"], "gives": format!("{id}-out"), "run": "true"});
+    for (key, value) in more.as_object().unwrap() {
+        step[key] = value.clone();
+    }
+    step
+}
+
+fn call(pipeline: &str, more: Value) -> Value {
+    let mut step = step(pipeline, more);
+    let fields = step.as_object_mut().unwrap();
+    fields.remove("needs");
+    fields.remove("run");
+    step["kind"] = json!("pipeline");
+    step["pipeline"] = json!(pipeline);
+    step["with"] = json!({"input": "input"});
+    step
+}
+
+/// The one between has no way for it, so it goes on to the one that called that.
+#[test]
+fn a_failure_goes_up_to_the_first_that_has_a_way() {
+    let d = folder("up");
+    let _service = serve(&d);
+    let low = json!([step("look", json!({"run": "echo it is red; exit 1"}))]);
+    let middle = json!([call("low", json!({})), step("never", json!({}))]);
+    let last = step(
+        "last",
+        json!({"needs": ["middle-out"], "run": "echo \"$IN_MIDDLE_OUT\""}),
+    );
+    let by_else = json!([
+        call("middle", json!({"else": "last", "next": "last"})),
+        last
+    ]);
+    let below = [("middle", middle), ("low", low)];
+    let id = start_first(&d, &[&[("top", by_else)], &below[..]].concat());
+    let j = job(&d, &id, "done");
+    assert_eq!(j["passed"], json!({"middle": "else", "last": ""}));
+    assert!(printed(&d, &id, "002-last").contains("it is red"));
+    let middle = job(&d, j["children"]["middle"].as_str().unwrap(), "done");
+    assert_eq!(
+        (&middle["states"], &middle["note"]),
+        (&json!(["failed", ""]), &json!("finished: it failed"))
+    );
+
+    let back = json!({"back": {"to": "make", "max": 1}});
+    let by_back = json!([step("make", json!({})), call("middle", back)]);
+    let id = start_first(&d, &[("top", by_back)]);
+    let j = job(&d, &id, "waiting");
+    assert_eq!(
+        (&j["tries"], &j["child"]),
+        (&json!({"middle": 2}), &Value::Null)
+    );
+    assert_eq!(j["loop"]["why"], "look: failed. it is red");
+}
+
+/// A case may be called like the way of a failure, and a job may go back to before the step where it was started.
+#[test]
+fn a_case_called_else_and_a_way_back_before_the_start() {
+    let d = folder("case-else");
+    let _service = serve(&d);
+    let mut route = step(
+        "sort",
+        json!({"kind": "route", "run": "echo else", "to": {"x": "end", "else": "last"}}),
+    );
+    route.as_object_mut().unwrap().remove("gives");
+    let id = start_first(&d, &[("p", json!([route, step("last", json!({}))]))]);
+    let j = job(&d, &id, "done");
+    assert_eq!(
+        (&j["states"], &j["passed"]["sort"]),
+        (&json!(["done", "done"]), &json!("else"))
+    );
+
+    let make = step(
+        "make",
+        json!({"run": "touch made.ignored; until [ -e ../go ]; do sleep 0.05; done"}),
+    );
+    let look = step(
+        "look",
+        json!({"run": "[ -e made.ignored ]", "back": {"to": "make", "max": 1}}),
+    );
+    start_first(&d, &[("q", json!([make, look]))]);
+    let q = [
+        "start",
+        "--file",
+        "shop/.pipeflows/q.json",
+        "--from",
+        "look",
+        "it",
+    ];
+    let id = run(&d, &q).1;
+    // The first `q` has the only place.
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
+    drop(_service);
+    let _service = serve(&d);
+    let j = until("it is before its start", || {
+        let j = job(&d, id.trim(), "working");
+        (j["at"] == 0).then_some(j)
+    });
+    assert_eq!(
+        (&j["states"], &j["line"]),
+        (&json!(["run", "back"]), &json!([0, 1]))
+    );
+    fs::write(d.join("home/work/go"), "").unwrap();
+    assert_eq!(
+        job(&d, id.trim(), "done")["states"],
+        json!(["done", "done"])
+    );
+}
+
+/// Several steps may give the same name, and what goes is only what a step after the target has given.
+#[test]
+fn going_back_leaves_what_no_later_step_gave() {
+    let d = folder("back-keeps");
+    let _service = serve(&d);
+    let write = step("write", json!({"gives": "change", "run": "echo written"}));
+    let show = json!({"needs": ["change"], "run": "echo \"<$IN_CHANGE>\""});
+    let once = "[ -e looked.ignored ] || { touch looked.ignored; exit 1; }";
+    let look = |to: &str| step("look", json!({"run": once, "back": {"to": to, "max": 1}}));
+    let fix = json!({"gives": "change", "run": "echo fixed"});
+
+    // `fix` is a way that the job never takes.
+    let test = step("test", json!({"else": "fix", "next": "end"}));
+    let steps = json!([
+        write,
+        step("docs", show.clone()),
+        look("docs"),
+        test,
+        step("fix", fix.clone())
+    ]);
+    let id = start_first(&d, &[("p", steps)]);
+    let j = job(&d, &id, "done");
+    assert_eq!(j["passed"].get("fix"), None);
+    for log in ["002-docs", "004-docs"] {
+        assert!(printed(&d, &id, log).contains("written"), "{log}");
+    }
+
+    // `extra` is before the step that sends back, but the route has left it out.
+    let route = |run: &str| {
+        let to = json!({"big": "extra", "small": "use"});
+        let mut route = step("sort", json!({"kind": "route", "run": run, "to": to}));
+        route.as_object_mut().unwrap().remove("gives");
+        route
+    };
+    let mut extra = step("extra", fix);
+    extra["next"] = json!("use");
+    let with = |run: &str| {
+        let used = step("use", show.clone());
+        json!([write, route(run), extra, used, look("sort")])
+    };
+    let id = start_first(&d, &[("q", with("echo small"))]);
+    job(&d, &id, "done");
+    for log in ["003-use", "006-use"] {
+        assert!(printed(&d, &id, log).contains("written"), "{log}");
+    }
+
+    // Now `extra` has run the first time, and what it gave goes.
+    let big_once = "if [ -e looked.ignored ]; then echo small; else echo big; fi";
+    let id = start_first(&d, &[("r", with(big_once))]);
+    job(&d, &id, "done");
+    assert!(printed(&d, &id, "004-use").contains("fixed"));
+    assert!(printed(&d, &id, "007-use").contains("<>"));
+}
+
+/// It works in the copy of the project, which goes with the job.
+#[test]
+fn a_cancel_waits_until_the_command_of_a_called_pipeline_has_ended() {
+    let d = folder("cancel-command");
+    let _service = serve(&d);
+    let slow = "trap 'sleep 0.5; pwd; exit' TERM; echo $$; while :; do sleep 0.05; done";
+    let low = json!([step("slow", json!({"run": slow}))]);
+    let id = start_first(
+        &d,
+        &[("top", json!([call("low", json!({}))])), ("low", low)],
+    );
+    let child = until("it calls", || {
+        let child = job(&d, &id, "working")["child"].clone();
+        child.as_str().map(String::from)
+    });
+    let log = d.join(format!("home/logs/{child}/001-slow.log"));
+    let pid = until("it runs", || {
+        fs::read_to_string(&log).ok().filter(|t| t.ends_with('\n'))
+    });
+    assert_eq!(run(&d, &["cancel", &id]).0, 0);
+    let j = job(&d, &id, "cancelled");
+    assert_eq!(j["states"], json!(["cancelled"]));
+    let work = d.join("home/work").join(&id);
+    assert!(printed(&d, &child, "001-slow").contains(&work.display().to_string()));
+    assert!(!is_alive(pid.trim()) && !work.exists());
+    assert_eq!(
+        job(&d, &child, "cancelled")["results"][0]["outcome"],
+        "stopped"
+    );
+    assert_eq!(run(&d, &["cancel", &id]).0, 1, "it is over");
 }
 
 /// The stand-ins of the exam for claude and Herdr. `answers` is what claude does, one for each message that it gets.
@@ -888,6 +1102,65 @@ fn cancel_below(test: &str, can_interrupt: bool) {
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["cwd"], calls[1]["cwd"]);
     assert!(!d.join("went-on").exists(), "two agents were in one copy");
+}
+
+/// The reason goes down to the agent, and what that gives comes back up.
+#[test]
+fn work_that_a_called_pipeline_did_is_sent_back_into_it() {
+    let d = folder("back-into");
+    let _agents = Agents(&d);
+    let _service = serve_agents(&d, json!([{"text": "bad"}, {"text": "good"}]));
+    let agent = json!([{"id": "a", "title": "A", "kind": "agent", "needs": ["input"], "gives": "x", "do": "work"}]);
+    let look = step(
+        "look",
+        json!({"needs": ["low-out"], "run": "echo looked; echo \"$IN_LOW_OUT\" | grep good", "back": {"to": "low", "max": 1}}),
+    );
+    let id = start_first(
+        &d,
+        &[
+            ("top", json!([call("low", json!({})), look])),
+            ("low", agent),
+        ],
+    );
+    job(&d, &id, "done");
+    let calls = told(&d);
+    assert_eq!(calls.len(), 2);
+    let prompt = calls[1]["prompt"].as_str().unwrap();
+    assert!(
+        prompt.contains("# Why it was sent back\n\nexit code 1\nlooked"),
+        "{prompt}"
+    );
+}
+
+/// The service is killed between the cancel and its work. The caller goes on, so the agent has to be stopped all the same.
+#[test]
+fn a_cancel_of_a_called_pipeline_outlives_the_service() {
+    let d = folder("cancel-below-down");
+    let _agents = Agents(&d);
+    write_caller(&d);
+    let answers = json!([{"sleep": 5, "sh": "touch \"$FAKE/went-on\""}]);
+    let mut service = serve_agents(&d, answers);
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    is_told(&d, 1);
+    let child = until("the tab of the agent is known", || {
+        let child = job(&d, id, "working")["child"].clone();
+        let child = child.as_str()?.to_string();
+        job(&d, &child, "working")["terms"][0].as_str()?;
+        Some(child)
+    });
+    service.end("-KILL");
+    // As the service leaves it right after it has taken the cancel.
+    let file = d.join(format!("home/jobs/{child}.json"));
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    saved["refused"] = json!({"why": "x", "short": "x", "by_user": true});
+    fs::write(&file, saved.to_string()).unwrap();
+    let _service = serve_fakes(&d);
+    job(&d, &child, "cancelled");
+    job(&d, id, "waiting");
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(!d.join("went-on").exists(), "it worked on");
 }
 
 #[test]

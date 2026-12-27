@@ -67,8 +67,8 @@ fn until_now(jobs: &Jobs, job: &Job) -> String {
     let (mut ran, mut back) = (vec![], vec![]);
     for job in line {
         for s in &job.steps {
-            let way = job.passed.get(text(s, "id"));
-            if s["kind"] != "human" && way.is_some_and(|w| w != "else") {
+            let is_passed = job.passed.contains_key(text(s, "id"));
+            if s["kind"] != "human" && is_passed && !job.has_failed(s) {
                 ran.push(format!("✓ {}", text(s, "title")));
             }
         }
@@ -108,13 +108,27 @@ fn does(jobs: &Jobs, job: &Job, choice: &str) -> String {
     let step = &job.steps[job.at];
     let title_of_it = text(step, "title");
     match choice {
-        "yes" => path(jobs, job, ways(&job.steps, job.at)[0].1),
-        "no" if has(step, "back") => {
-            let to = title(job, text(&step["back"], "to"));
-            format!("back to “{to}” with your reason, and then on from there")
+        "yes" | "on" => path(jobs, job, ways(&job.steps, job.at)[0].1),
+        "no" => {
+            // Without a way of its own the no goes up to a caller that has one.
+            let has_way = has(step, "back") || has(step, "else");
+            let above = if has_way { None } else { job.way_above(jobs) };
+            let to = above.unwrap_or(job);
+            let step = &to.steps[to.at];
+            if has(step, "back") {
+                let to = title(to, text(&step["back"], "to"));
+                return format!("back to “{to}” with your reason, and then on from there");
+            }
+            if !has(step, "else") {
+                return without(jobs, job);
+            }
+            let path = path(jobs, to, text(step, "else"));
+            match above {
+                Some(_) => format!("{} ends here. Then: {path}", job.pipeline),
+                None => path,
+            }
         }
-        "no" if has(step, "else") => path(jobs, job, text(step, "else")),
-        "again" if step["kind"] == "agent" => {
+        "again" if job.is_by_agent() => {
             format!("“{title_of_it}” is tried again, with what you write, if you write anything")
         }
         "again" => format!("“{title_of_it}” is tried again"),
@@ -124,12 +138,12 @@ fn does(jobs: &Jobs, job: &Job, choice: &str) -> String {
                 "“{title_of_it}” works on, and you are asked again if it takes as long once more"
             )
         }
-        // `cancel`, or a no that has no way.
+        // `cancel`
         _ => without(jobs, job),
     }
 }
 
-/// What comes when this job ends without its result.
+/// What comes when this job is cancelled, or ends with a no that nobody has a way for.
 fn without(jobs: &Jobs, job: &Job) -> String {
     let Some(caller) = job.caller(jobs) else {
         return "the job ends here. Nothing that was done is undone".into();
@@ -140,7 +154,7 @@ fn without(jobs: &Jobs, job: &Job) -> String {
         return format!("{name} ends here. Then: {path}");
     }
     let title = text(step, "title");
-    format!("{name} ends here, and you are asked whether to start “{title}” again")
+    format!("{name} ends here, and you are asked whether to go on without “{title}”")
 }
 
 /// The names of the steps from `to` on, as far as it is sure and the user is not asked again.

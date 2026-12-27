@@ -93,12 +93,40 @@ pub fn ways(steps: &[Value], i: usize) -> Vec<(&str, &str)> {
     out
 }
 
+/// The steps that surely come from step i on, whichever way a route takes. That one may fail is not looked at.
+pub fn certain(steps: &[Value], i: usize) -> Vec<usize> {
+    // Of each step what comes from it on, the last step first: ways lead only down.
+    let mut from: Vec<HashSet<usize>> = vec![HashSet::new(); steps.len()];
+    for n in (i..steps.len()).rev() {
+        let mut ways = ways(steps, n);
+        if steps[n]["kind"] != "route" {
+            ways.truncate(1);
+        }
+        let after = |(_, t): &(&str, &str)| {
+            let to = steps.iter().position(|s| s["id"] == *t);
+            to.map_or(HashSet::new(), |t| from[t].clone()) // nothing comes after the end
+        };
+        let all = ways.iter().map(after);
+        let mut sure = all.reduce(|a, b| &a & &b).unwrap_or_default();
+        sure.insert(n);
+        from[n] = sure;
+    }
+    let mut out: Vec<usize> = from[i].iter().copied().collect();
+    out.sort_unstable();
+    out
+}
+
+/// Whether an agent does this step, and not a command or the user.
+pub fn is_by_agent(step: &Value) -> bool {
+    step["kind"] == "agent" || step["kind"] == "route" && !has(step, "run")
+}
+
 /// The programs of all agents that a pipeline starts itself, each once.
 pub fn agents(p: &Value) -> Vec<&str> {
     let of_all = p["agent"].as_str().unwrap_or("claude");
     let mut out = vec![];
     for s in list(p, "steps") {
-        if s["kind"] == "agent" || s["kind"] == "route" && !has(s, "run") {
+        if is_by_agent(s) {
             let command = s["agent"].as_str().unwrap_or(of_all);
             let program = command.split(' ').next().unwrap_or(command);
             if !out.contains(&program) {
