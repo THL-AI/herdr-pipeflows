@@ -28,6 +28,9 @@ pub enum News {
     Over(Answer),
     /// The service wanted the thread to end. The agent goes on.
     Left,
+    /// All `ended` commands of the job have run: what came of each, and its level in the feed.
+    /// None: the service ends, and the next one runs them again.
+    Ended(Option<Vec<(String, &'static str)>>),
 }
 
 /// Why an agent needs the user: the kind of the card, `tab` or `late`, and its question.
