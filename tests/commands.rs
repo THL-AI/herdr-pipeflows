@@ -180,3 +180,30 @@ fn the_doctor_cleans_up_after_a_start_that_failed() {
     assert!(after.starts_with("kill pl-doctor-"), "{log}");
     assert!(after.contains("\nrm pl-doctor-"), "{log}");
 }
+
+#[test]
+fn the_examples_in_the_skill_are_valid() {
+    let d = folder("skill");
+    let skill = include_str!("../skills/new-pipeline/SKILL.md");
+    let examples = skill.split("```json\n").skip(1);
+    let examples = examples.map(|x| x.split("```").next().unwrap());
+    // Others show only a part of a file.
+    let mut files: Vec<(String, &str)> = examples
+        .filter_map(|text| Some((serde_json::from_str::<Value>(text).ok()?, text)))
+        .filter_map(|(x, text)| match x.is_array() {
+            true => Some(("timers".into(), text)),
+            false => Some((x["steps"].as_array().and(x["name"].as_str())?.into(), text)),
+        })
+        .collect();
+    // `triage` calls `bug`, so all are there before the first check.
+    files.sort();
+    for (name, text) in &files {
+        fs::write(d.join(format!("shop/.pipeflows/{name}.json")), text).unwrap();
+    }
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["bug", "e2e", "timers", "triage"]);
+    for name in names {
+        let (code, _, err) = run(&d, &["check", &format!("shop/.pipeflows/{name}.json")]);
+        assert_eq!(code, 0, "{name}: {err}");
+    }
+}
