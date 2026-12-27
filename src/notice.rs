@@ -1,6 +1,6 @@
 //! A notice on the desktop, so that the user knows that a job waits for them.
 
-use crate::command::program;
+use crate::command::{program, spawn};
 use std::process::Stdio;
 
 /// Shows it beside the work. Where that does not work out, there is none.
@@ -30,5 +30,5 @@ pub fn show(title: &str, text: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // It waits for the program, or that would stay as a zombie.
-    std::thread::spawn(move || command.status());
+    std::thread::spawn(move || spawn(&mut command).and_then(|mut child| child.wait()));
 }

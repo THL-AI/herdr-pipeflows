@@ -1,6 +1,6 @@
 //! The one way to ask git something. It may hang, on a big copy, a network disk or a slow hook, so it always has a time limit.
 
-use crate::command::{Broken, GRACE, LOOK, program};
+use crate::command::{Broken, GRACE, LOOK, program, spawn};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -37,9 +37,7 @@ impl Git<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        let child = command
-            .spawn()
-            .map_err(|e| Broken::Error(format!("{what}: {e}")))?;
+        let child = spawn(&mut command).map_err(|e| Broken::Error(format!("{what}: {e}")))?;
         let group = child.id() as libc::pid_t;
         let (sender, over) = mpsc::channel();
         std::thread::spawn(move || sender.send(child.wait_with_output()));

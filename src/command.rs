@@ -14,9 +14,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a command may clean up after itself when it is stopped.
@@ -61,6 +61,20 @@ pub fn program(name: &str) -> Command {
         command.env("PATH", path); // else it keeps the one that we have
     }
     command
+}
+
+/// Held while a pipe is made and a program starts. A Mac cannot make a pipe that programs do not inherit; it only says so a moment
+/// later. A program that starts in between keeps the pipe open, and who reads from it waits until that program ends.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts a program. All that the service starts has to come through here or through `Started`.
+pub fn spawn(command: &mut Command) -> io::Result<Child> {
+    let _alone = alone();
+    command.spawn()
 }
 
 /// Before the PATH that the login shell prints, as it may print other things too.
@@ -157,9 +171,11 @@ pub struct Started {
 impl Started {
     /// The output comes through a pipe: a command that writes to /dev/stderr would empty a file.
     pub fn new(command: &mut Command, mut log: File) -> io::Result<Started> {
+        let alone = alone();
         let (mut output, input) = io::pipe()?;
         command.stdout(input.try_clone()?).stderr(input);
         let child = command.spawn();
+        drop(alone);
         // Our own ends of the pipe have to go, or it never comes to its end.
         command.stdout(Stdio::null()).stderr(Stdio::null());
         let child = child?;
@@ -516,6 +532,26 @@ mod tests {
             Some("/a:/bin".into())
         );
         assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Only on a Mac this could go wrong, see `STARTING`.
+    #[test]
+    fn a_program_does_not_get_the_pipes_of_another_one() {
+        for _ in 0..100 {
+            let long = std::thread::spawn(|| {
+                let log = File::create("/dev/null").unwrap();
+                Started::new(Command::new("sleep").arg("5").process_group(0), log).unwrap()
+            });
+            let mut quick = Command::new("true");
+            let quick = spawn(quick.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+            let began = Instant::now();
+            quick.wait_with_output().unwrap();
+            let took = began.elapsed();
+            let mut long = long.join().unwrap();
+            signal(&long.child, libc::SIGKILL);
+            long.child.wait().unwrap();
+            assert!(took < Duration::from_secs(3), "it waited for the other one");
+        }
     }
 
     #[test]
