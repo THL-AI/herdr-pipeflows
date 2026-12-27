@@ -3,7 +3,7 @@
 use crate::command::{last_line, read_ends};
 use crate::job::{Job, Status, now};
 use crate::json::{self, list, text};
-use crate::service::{Running, Settings};
+use crate::service::{Control, Running, Settings};
 use crate::{draw, folders};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -39,7 +39,7 @@ pub fn view(
     running: &HashMap<String, Running>,
     feed: &[Value],
     settings: &Settings,
-    until: f64,
+    control: &Control,
 ) -> Value {
     let mut newest: Vec<&Job> = jobs.values().collect();
     newest.sort_by(|a, b| b.created.total_cmp(&a.created));
@@ -47,11 +47,11 @@ pub fn view(
     waiting.sort_by(|a, b| a.since.total_cmp(&b.since));
     let rows: Vec<Value> = newest
         .iter()
-        .map(|j| row(j, jobs, running, until))
+        .map(|j| row(j, jobs, running, control))
         .collect();
     let cards: Vec<Value> = waiting.into_iter().filter_map(card).collect();
     json!({
-        "interface": 1, "stopped": false, "until": until, "maxParallel": settings.max_parallel,
+        "interface": 1, "stopped": control.stopped, "until": control.until, "maxParallel": settings.max_parallel,
         "jobs": rows, "cards": cards, "feed": &feed[..feed.len().min(60)], "timetable": [],
     })
 }
@@ -87,12 +87,12 @@ fn terminal(job: &Job) -> Option<&str> {
     Some(&tab.address)
 }
 
-/// A job as others see it. `until`: the subscription limit is reached, and nothing starts before this time.
+/// A job as others see it.
 fn row(
     job: &Job,
     jobs: &BTreeMap<String, Job>,
     running: &HashMap<String, Running>,
-    until: f64,
+    control: &Control,
 ) -> Value {
     let child = job.child(jobs).filter(|c| !c.is_over());
     // A job that has called another one shows what is going on there.
@@ -108,7 +108,8 @@ fn row(
     let at = deepest.steps.get(deepest.at); // none when it is done
     let title = at.map_or("", |s| text(s, "title"));
     let mut note: String = match status {
-        Status::Queued if now() < until => "waits for the limit".into(),
+        Status::Queued if control.stopped => "stopped by you".into(),
+        Status::Queued if now() < control.until => "waits for the limit".into(),
         Status::Queued => "waits for a free place".into(),
         Status::Working | Status::Calling => run
             .and_then(|r| doing(deepest, r))
@@ -117,6 +118,11 @@ fn row(
         Status::Done if job.refused.is_some() => "finished: you said no".into(),
         Status::Done => "finished".into(),
         Status::Cancelled => "cancelled".into(),
+    };
+    let shown = if control.stopped && status == Status::Queued {
+        json!("stopped")
+    } else {
+        json!(status)
     };
     if child.is_some() {
         note = format!("{} · {note}", deepest.pipeline);
@@ -174,7 +180,7 @@ fn row(
     };
     json!({
         "id": job.id, "project": job.project, "file": job.file, "pipeline": job.pipeline, "title": job.title,
-        "status": status, "note": note, "since": job.since,
+        "status": shown, "note": note, "since": job.since,
         "steps": job.steps.iter().map(|s| text(s, "title")).collect::<Vec<_>>(),
         "at": at, "from": job.from,
         "states": all.clone().map(state).collect::<Vec<_>>(),
@@ -218,7 +224,9 @@ pub fn past(project: &str, limit: usize) -> Result<String, String> {
     let more = roots.len() > limit;
     roots.truncate(limit);
     newest.retain(|j| roots.contains(&j.root.as_str()));
-    let rows = newest.iter().map(|j| row(j, &jobs, &HashMap::new(), 0.0));
+    let rows = newest
+        .iter()
+        .map(|j| row(j, &jobs, &HashMap::new(), &Control::default()));
     Ok(json!({"jobs": rows.collect::<Vec<_>>(), "more": more}).to_string())
 }
 
@@ -233,6 +241,9 @@ pub fn status() -> Result<String, String> {
     let mut out = vec![format!(
         "The service {runs}. Its last sign of life was {ago:.0} s ago."
     )];
+    if state["stopped"] == true {
+        out.push("You have stopped all work. It goes on with `pipeflows continue`.".into());
+    }
     for j in list(&state, "jobs") {
         let [id, status, project, title, note] =
             ["id", "status", "project", "title", "note"].map(|k| text(j, k));

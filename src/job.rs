@@ -82,7 +82,7 @@ pub struct Job {
     pub returns: Vec<Value>,
     /// The last of these, as the state shows it.
     pub last_return: Option<Value>,
-    /// Why it has ended without doing its work: the user has cancelled it, or said no at its end.
+    /// Why it ends without doing its work: the user has cancelled it, or said no at its end.
     pub refused: Option<String>,
     /// When the current run began, and how long that has waited for the user.
     pub begun: f64,
@@ -312,6 +312,11 @@ impl Job {
         self.status == Status::Done || self.status == Status::Cancelled
     }
 
+    /// The user has cancelled it, and it is over as soon as its step has stopped.
+    pub fn is_being_cancelled(&self) -> bool {
+        self.refused.is_some() && !self.is_over()
+    }
+
     /// The id of the job that its step calls. Another one each time that it comes to the step, but always the same one
     /// until then, so that a crash between two writes cannot start it twice.
     pub fn id_of_child(&self) -> String {
@@ -357,7 +362,9 @@ impl Job {
 
     /// Whether somebody still waits for what the agent with this ticket has to say.
     pub fn takes(&self, ticket: u64) -> bool {
-        self.ticket == ticket && [Status::Working, Status::Waiting].contains(&self.status)
+        self.ticket == ticket
+            && [Status::Working, Status::Waiting].contains(&self.status)
+            && !self.is_being_cancelled()
     }
 
     /// Whether its card is about an agent that is still at work.
