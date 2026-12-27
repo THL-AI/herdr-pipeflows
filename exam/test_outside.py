@@ -581,6 +581,14 @@ class Test(unittest.TestCase):
             for id in [self.run_("start", "--file", f, i) for i in "abcdef"]:
                 self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["done"])
 
+    def test_a_job_begins_with_what_is_on_the_remote(self):
+        """Not with what the user has committed, and also when they have not fetched the news."""
+        subprocess.run("git clone -q r.git other && cd other && echo new > a.txt && git commit -qam x && git push -q origin main"
+                       " && cd ../shop && echo x > b.txt && git add b.txt && git commit -qm mine", shell=True, check=True, cwd=self.d, env=self.env)
+        id = self.begin({**HOOK, "needs": ["input"], "run": "cat a.txt; ls"})
+        self.job(id, "done")
+        self.assertEqual(self.out(id), "new\na.txt\n")
+
     def test_unseen(self):
         f = self.file("p", ONLY)
         def see(command):
