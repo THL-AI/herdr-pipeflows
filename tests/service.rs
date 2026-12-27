@@ -2478,6 +2478,93 @@ fn a_herdr_that_is_away_at_the_end_of_a_job_is_told() {
     }
 }
 
+/// A service whose Herdr says no to `kill` while there is a file `refuse-kill`, and so on. That no is not JSON.
+fn serve_with_refusing_herdr(d: &Path, answers: Value, settings: &str) -> Service {
+    make_fakes(d, answers);
+    fs::write(d.join("home/settings.json"), settings).unwrap();
+    let hc = fs::read_to_string(d.join("hc")).unwrap();
+    let refuse =
+        "\nif (d.parent / f'refuse-{a[0]}').exists(): sys.exit(f'no {a[0]}\\nfor you')\nlost = ";
+    let refusing = hc.replacen("\nlost = ", refuse, 1);
+    assert_ne!(hc, refusing);
+    fs::write(d.join("hc"), refusing).unwrap();
+    serve_fakes(d, &[])
+}
+
+#[test]
+fn an_agent_that_herdr_refuses_to_end_is_told() {
+    let d = folder("herdr-refuses-kill");
+    let _agents = Agents(&d);
+    let settings = r#"{"pollSeconds": 0.03}"#;
+    let _service = serve_with_refusing_herdr(&d, json!([{"sleep": 60}]), settings);
+    let id = start_agent(&d, &["it"]);
+    is_told(&d, 1);
+    until("its tab is known", || {
+        job(&d, &id, "working")["terms"][0].as_str().map(|_| ())
+    });
+    for what in ["interrupt", "kill"] {
+        fs::write(d.join(format!("refuse-{what}")), "").unwrap();
+    }
+    assert_eq!(run(&d, &["cancel", &id]).0, 0);
+    job(&d, &id, "cancelled");
+    assert!(is_alive(&agents(&d)[0]));
+    let why = format!(
+        "Herdr reports an error ({} kill: no kill for you)",
+        d.join("hc").display()
+    );
+    let told = feed(&d, "you");
+    for may_be in [
+        "A may still be at work",
+        "tabs of its agents may still be open",
+    ] {
+        assert!(told.contains(&format!("{why}, so {may_be}")), "{told:?}");
+    }
+    assert!(!told.iter().any(|t| t.contains("does not answer")));
+}
+
+#[test]
+fn what_herdr_refuses_while_an_agent_is_watched_is_shown() {
+    for what in ["read", "send"] {
+        let d = folder(&format!("herdr-refuses-{what}"));
+        let _agents = Agents(&d);
+        let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 0.1, "silentMinutes": 0.05}"#;
+        let answers = json!([{"sh": UNTIL_GO, "forget": 1}, {}]);
+        let _service = serve_with_refusing_herdr(&d, answers, settings);
+        let id = start_agent(&d, &["it"]);
+        until("its tab is known", || {
+            job(&d, &id, "working")["terms"][0].as_str().map(|_| ())
+        });
+        let asks = |ask: &str| {
+            until(ask, || {
+                let text = fs::read_to_string(d.join("home/state.json")).unwrap();
+                let state: Value = serde_json::from_str(&text).unwrap();
+                let card = &state["cards"][0];
+                (card["ask"] == ask).then(|| card["brief"].as_str().unwrap().to_string())
+            })
+        };
+        fs::write(d.join("lost"), "9e9").unwrap();
+        asks("Herdr does not answer. A may still be at work");
+
+        // It answers again, and the agent has to be reminded.
+        fs::write(d.join(format!("refuse-{what}")), "").unwrap();
+        fs::write(d.join("go"), "").unwrap();
+        fs::remove_file(d.join("lost")).unwrap();
+        let hc = d.join("hc").display().to_string();
+        let why = format!("Herdr reports an error ({hc} {what}: no {what} for you)");
+        let brief = asks(&format!("{why}. A may still be at work"));
+        assert!(
+            brief.contains("It was at: Herdr reports an error"),
+            "{brief}"
+        );
+        assert_eq!(told(&d).len(), 1);
+
+        // The agent was not given up.
+        fs::remove_file(d.join(format!("refuse-{what}"))).unwrap();
+        job(&d, &id, "done");
+        assert_eq!(agents(&d).len(), 1);
+    }
+}
+
 #[test]
 fn a_big_tmpdir_holds_up_nothing() {
     let d = folder("big");

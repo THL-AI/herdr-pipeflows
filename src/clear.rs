@@ -27,9 +27,15 @@ pub fn clear(
     let mut stays = vec![];
     // First, as the programs in them work in the two folders.
     match wait_for(move || herdr::close(&tabs), CLOSE_MINUTES, stop) {
-        Ok(true) => {}
+        Ok(Ok(())) => {}
         Err(Broken::Stopped) => return None,
-        _ => stays.push("Herdr does not answer, so tabs of its agents may still be open".into()),
+        failed => {
+            let why = match failed {
+                Ok(Err(why)) => why.words(),
+                _ => herdr::AWAY.into(),
+            };
+            stays.push(format!("{why}, so tabs of its agents may still be open"));
+        }
     }
     let tmp = folders::tmp(id);
     let place = tmp.display().to_string();
