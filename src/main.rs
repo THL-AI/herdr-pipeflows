@@ -1,4 +1,5 @@
 mod agent;
+mod card;
 mod check;
 mod command;
 mod copy;
@@ -32,6 +33,7 @@ pipeflows doctor               whether all is there that the jobs need, and Herd
 pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
 pipeflows answer JOB CARD CHOICE [NOTE]
                                answers a card
+pipeflows try JOB              starts what the card asks you to look at, in a tab, and prints its address
 pipeflows numbers --file FILE [--last N] [--job JOB] --json
                                what a pipeline takes, as JSON: the average of its last finished jobs, or one job
 pipeflows check FILE           what is wrong in a pipeline file or a timers.json; draws it and remembers its project
@@ -69,6 +71,7 @@ fn main() -> ExitCode {
         },
         ["answer", job, card, choice] => inbox::answer(job, card, choice, ""),
         ["answer", job, card, choice, note] => inbox::answer(job, card, choice, note),
+        ["try", job] => inbox::try_it(job),
         [
             "hand-in",
             job,

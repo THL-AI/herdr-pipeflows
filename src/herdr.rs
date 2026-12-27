@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Why Herdr did not do it.
@@ -202,12 +203,13 @@ pub fn close(addresses: &[&str]) -> bool {
 }
 
 /// What a space and a tab are called. Names belong to the window: while it is closed this fails, and they stay as Herdr makes them.
-pub fn name(space: String, title: String, tab: String, step: String) {
+/// A program that ends right after this has to wait for the thread.
+pub fn name(space: String, title: String, tab: String, step: String) -> JoinHandle<()> {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500)); // the window has to see the tab first
         let _ = rename("space", &space, &title);
         let _ = rename("tab", &tab, &step);
-    });
+    })
 }
 
 /// Names a `space` or a `tab`.

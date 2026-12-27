@@ -2,12 +2,12 @@
 //! so nothing is lost while the service is down.
 
 use crate::command::as_text;
-use crate::folders;
+use crate::herdr::{self, Trouble};
 use crate::job::{Job, now};
 use crate::json::{self, list, text};
-use crate::state;
+use crate::{agent, folders, state};
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{Read, Write};
 
 pub fn send(command: &Value) -> Result<(), String> {
     let time = (now() * 1e6) as u64;
@@ -47,6 +47,33 @@ pub fn answer(id: &str, card: &str, choice: &str, note: &str) -> Result<String, 
         return Err("Not an answer to this card.".into());
     }
     send(&json!({"cmd": "answer", "job": id, "card": open["id"], "choice": choice, "note": note}))?;
+    Ok(String::new())
+}
+
+/// `pipeflows try`: starts what the card asks the user to look at, in a tab of the job.
+pub fn try_it(id: &str) -> Result<String, String> {
+    let job = the_job(id)?;
+    if job.card.as_ref().is_none_or(|card| card["try"] != true) {
+        return Err("This job has no card with something to start.".into());
+    }
+    let command = text(&job.steps[job.at], "try");
+    let after = "bash -c -- \"$0\"; echo; echo 'It has ended. You can close this tab.'; exec bash";
+    let argv = ["bash", "-c", after, command].map(String::from);
+    // A capital letter, as no step is called so.
+    let (space, tab) = (format!("pl-{}", job.root), format!("pl-{id}-Try"));
+    let name = agent::name(&format!("{id}/Try"));
+    let address = herdr::start(&name, &space, &tab, &folders::work(&job.root), &argv);
+    let address = address.map_err(|why| match why {
+        Trouble::Refused(why) | Trouble::Away(why) => why,
+        Trouble::Gone => "The tab was gone at once.".into(),
+    })?;
+    // The service closes the tab with the job.
+    send(&json!({"cmd": "try", "job": id, "address": address}))?;
+    // Whoever has asked for the address need not wait for the names.
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "{address}").and_then(|()| out.flush());
+    let title = job.title.chars().take(40).collect();
+    let _ = herdr::name(space, title, tab, "Try it".into()).join();
     Ok(String::new())
 }
 
