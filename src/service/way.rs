@@ -30,7 +30,17 @@ impl Service {
                 None if job.waits_for_copy_of(&self.jobs).is_some() => {}
                 None => {
                     let id = job.id_of_child();
-                    match job::call(&job, id.clone()) {
+                    let file = folders::job_file(&id);
+                    let child = if file.exists() {
+                        // Its file has to stay as it is, so a new one gets another id.
+                        let file = file.display();
+                        Err(format!(
+                            "It was called already, but the file of that job cannot be read: {file}. An agent of it may still be at work."
+                        ))
+                    } else {
+                        job::call(&job, id.clone())
+                    };
+                    match child {
                         Ok(child) => {
                             self.tell_start(&child);
                             job.children.insert(id_of_step.into(), id.clone());

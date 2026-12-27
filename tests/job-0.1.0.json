@@ -1,0 +1,204 @@
+{
+  "id": "small-a0f5",
+  "project": "shop",
+  "repo": "/home/me/shop",
+  "file": "/home/me/shop/.pipeflows/small.json",
+  "pipeline": "small",
+  "title": "Make it blue",
+  "steps": [
+    {
+      "id": "build",
+      "title": "Build",
+      "kind": "agent",
+      "needs": [
+        "input"
+      ],
+      "gives": "report",
+      "do": "Do it."
+    },
+    {
+      "id": "test",
+      "title": "Test",
+      "kind": "check",
+      "needs": [
+        "report"
+      ],
+      "gives": "log",
+      "run": "echo fine"
+    },
+    {
+      "id": "ok",
+      "title": "Your OK",
+      "kind": "human",
+      "needs": [
+        "report"
+      ],
+      "gives": "decision",
+      "ask": "Is it right?",
+      "try": "true",
+      "back": {
+        "to": "build",
+        "max": 2
+      }
+    }
+  ],
+  "setups": [
+    {
+      "run": "true"
+    }
+  ],
+  "on": [
+    {
+      "when": "waiting",
+      "title": "Say it",
+      "run": "true"
+    }
+  ],
+  "gives": [
+    "report"
+  ],
+  "parent": null,
+  "root": "small-a0f5",
+  "by": "user",
+  "has_pulled": false,
+  "pulled_by": null,
+  "children": {},
+  "status": "waiting",
+  "at": 2,
+  "from": 0,
+  "results": {
+    "input": "Make it blue",
+    "log": "exit code 0\nfine",
+    "report": "ok"
+  },
+  "givers": {
+    "log": "test",
+    "report": "build"
+  },
+  "briefs": {},
+  "brief": "",
+  "about": "",
+  "files": "",
+  "passed": {
+    "build": "",
+    "test": ""
+  },
+  "runs": [
+    {
+      "step": "build",
+      "outcome": "done",
+      "summary": "did it",
+      "start": 1798376997.95869,
+      "end": 1798376998.6570294,
+      "waited": 0.0,
+      "session": "be87589d-8c62-44a3-91f1-333687b61e58"
+    },
+    {
+      "step": "test",
+      "outcome": "done",
+      "summary": "Test: passed",
+      "start": 1798376998.6828163,
+      "end": 1798376998.734464,
+      "waited": 0.0,
+      "session": ""
+    },
+    {
+      "step": "build",
+      "outcome": "done",
+      "summary": "did it",
+      "start": 1798376999.2400458,
+      "end": 1798376999.8211498,
+      "waited": 0.0,
+      "session": "be87589d-8c62-44a3-91f1-333687b61e58"
+    },
+    {
+      "step": "test",
+      "outcome": "done",
+      "summary": "Test: passed",
+      "start": 1798376999.8582647,
+      "end": 1798376999.9117444,
+      "waited": 0.0,
+      "session": ""
+    }
+  ],
+  "agent": "claude",
+  "mcp": true,
+  "tabs": {
+    "build": {
+      "address": "t1",
+      "pid": 558960,
+      "session": "be87589d-8c62-44a3-91f1-333687b61e58",
+      "told": 8
+    }
+  },
+  "user_tabs": {
+    "Try": "t9"
+  },
+  "ticket": 11,
+  "plan": [],
+  "feedback": "",
+  "reply": "",
+  "interrupted": false,
+  "rounds": {},
+  "unreached": [],
+  "returns": [
+    {
+      "from": "ok",
+      "to": "build",
+      "why": "Bluer",
+      "at": 1798376999.2398238,
+      "by_user": true
+    }
+  ],
+  "last_return": {
+    "from": 2,
+    "to": 0,
+    "times": 1,
+    "why": "Bluer",
+    "text": "The user said no. They said: Bluer"
+  },
+  "refused": {
+    "why": "The user cancelled it at the step Your OK.",
+    "short": "You cancelled it",
+    "by_user": true
+  },
+  "begun": 1798376999.8582647,
+  "held": 0.0,
+  "waits": {
+    "ok": 0.505204439163208
+  },
+  "errors": 0,
+  "cards": 2,
+  "card": {
+    "id": 2,
+    "kind": "ok",
+    "ask": "Is it right?",
+    "why": "## report\n\nok",
+    "options": [
+      {
+        "choice": "yes",
+        "label": "Yes",
+        "primary": true
+      },
+      {
+        "choice": "no",
+        "label": "No, send it back",
+        "note": true
+      },
+      {
+        "choice": "cancel",
+        "label": "Cancel the job"
+      }
+    ],
+    "said": {
+      "title": "What was done",
+      "text": "## report\n\nok"
+    },
+    "try": true
+  },
+  "created": 1798376997.474114,
+  "entered": 1798376997.958633,
+  "is_leaving": false,
+  "is_clearing": false,
+  "since": 1798376999.9119782
+}
