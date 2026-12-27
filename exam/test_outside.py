@@ -152,6 +152,12 @@ class Test(unittest.TestCase):
         self.assertEqual(json.loads(self.run_("unseen", "--file", p["file"])), {"base": "origin/main", "branch": "main", "commits": 0, "files": 1})
         self.assertIsNone(json.loads(self.run_("numbers", "--file", p["file"], "--json"))["usd"])
 
+    def test_an_idle_service_shows_that_it_runs(self):
+        self.serve()
+        time.sleep(2)  # what changes at its start is written by then
+        before = self.until(lambda s: s.get("time"))
+        self.until(lambda s: s["time"] > before, 24)
+
     def test_what_is_wrong_is_refused(self):
         f = self.file("p", ONLY)
         for args, code in ((["start", "--file", f], 1), (["start", "--file", f, "--set", "nope=1"], 1), (["start", "--file", f, "--from", "nope", "x"], 1), (["cancel", "nope"], 1), (["answer", "nope", "1", "yes"], 1),
