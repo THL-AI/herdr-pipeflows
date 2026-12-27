@@ -1,7 +1,7 @@
 //! How a command of a pipeline runs: what it finds around it, and what its end means. See "Commands" in FORMAT.md.
 //! The service and `rehearse` both use this, so that a rehearsal shows what a real run does.
 
-use crate::job::{Job, Outcome, clip};
+use crate::job::{Job, Outcome, clip, one_line};
 use crate::json::{pairs, text, texts};
 use crate::{copy, folders, json};
 use regex_lite::Regex;
@@ -249,7 +249,7 @@ impl From<Result<Answer, Broken>> for Answer {
             Err(Broken::Late(why) | Broken::Error(why)) => Answer {
                 outcome: Outcome::Error,
                 way: String::new(),
-                summary: clip(why.lines().next().unwrap_or(""), 150),
+                summary: one_line(why.lines().next().unwrap_or(""), 150),
                 text: why,
             },
         }
@@ -427,7 +427,7 @@ pub fn judge(step: &Value, code: i32, output: &str) -> Result<(String, String), 
         if cases.contains(&case) {
             return Ok((case.into(), printed));
         }
-        let case: String = case.chars().take(200).collect();
+        let case = one_line(case, 200);
         let cases = cases.join(", ");
         return Err(format!(
             "Its last line must be one of: {cases}. It was: {case}"
@@ -471,8 +471,8 @@ pub fn last_line(output: &str) -> Option<String> {
     let colors = Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("our own pattern");
     output
         .rsplit(['\n', '\r'])
-        .map(|l| colors.replace_all(l, "").trim().chars().take(120).collect())
-        .find(|l: &String| !l.is_empty())
+        .map(|l| one_line(&colors.replace_all(l, ""), 120))
+        .find(|l| !l.is_empty())
 }
 
 /// What was printed after the first `skip` bytes. Of very much only the beginning and the end, which is more than anybody is shown.

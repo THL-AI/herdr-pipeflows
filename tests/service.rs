@@ -1063,6 +1063,25 @@ fn what_setup_brings_and_refuses() {
 }
 
 #[test]
+fn a_long_error_is_one_line_in_the_results_and_whole_on_the_card() {
+    let d = folder("long-error");
+    make_repo(&d);
+    let _service = serve(&d);
+    let file = "apps/a-long-name-of-a-folder/with-another-one-in-it/.env";
+    in_shop(&d, &format!("mkdir -p $(dirname {file}); touch {file}"));
+    let id = start_with(&d, &["true"], json!({"copy": [file]}), &["x"]);
+    let j = job(&d, &id, "waiting");
+    let error = format!(
+        "setup: git does not ignore {file}, so a step could commit it. Put it in .gitignore, or in .git/info/exclude"
+    );
+    assert!(error.len() > 150);
+    assert_eq!(j["results"][1]["text"], error[..150]);
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["cards"][0]["why"], error);
+}
+
+#[test]
 fn a_called_pipeline_works_in_the_copy_of_its_caller() {
     let d = folder("calls");
     make_repo(&d);
