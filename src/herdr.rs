@@ -8,6 +8,9 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Said only when that is so.
+pub const AWAY: &str = "Herdr does not answer";
+
 /// Why Herdr did not do it.
 pub enum Trouble {
     /// There is no such tab, or another program is in it.
@@ -16,6 +19,20 @@ pub enum Trouble {
     Away(String),
     /// It answered, and will not do it.
     Refused(String),
+}
+
+impl Trouble {
+    /// What the user reads of it, in one line.
+    pub fn words(&self) -> String {
+        match self {
+            Trouble::Gone => "The program is not in its tab any more".into(),
+            Trouble::Away(_) => AWAY.into(),
+            Trouble::Refused(why) => {
+                let why: Vec<&str> = why.split_whitespace().collect();
+                format!("Herdr reports an error ({})", why.join(" "))
+            }
+        }
+    }
 }
 
 impl From<Trouble> for String {
@@ -180,23 +197,29 @@ pub fn again<T>(ask: impl Fn() -> Result<T, Trouble>) -> Result<T, Trouble> {
 }
 
 /// Presses the stop key of an agent, which stays in its tab. When that does not work, it ends the agent.
-/// False: Herdr was away for too long, and the agent may go on.
-pub fn interrupt(address: &str) -> bool {
+/// An error: the agent may go on.
+pub fn interrupt(address: &str) -> Result<(), Trouble> {
     match again(|| core(&["interrupt", address], 10).map(|_| ())) {
-        Ok(()) | Err(Trouble::Gone) => true,
+        Ok(()) | Err(Trouble::Gone) => Ok(()),
         Err(_) => close(&[address]),
     }
 }
 
-/// Ends the programs in these tabs. False: Herdr was away for too long, and some may live on.
-pub fn close(addresses: &[impl AsRef<str> + Sync]) -> bool {
-    let close = |address: &str| !matches!(again(|| kill(address)), Err(Trouble::Away(_)));
+/// Ends the programs in these tabs. One that is over already counts as ended: Herdr says yes to it, or that it knows no such tab.
+/// An error is that of the first tab that has one: its program may live on, and those in others too.
+pub fn close(addresses: &[impl AsRef<str> + Sync]) -> Result<(), Trouble> {
+    let close = |address: &str| match again(|| kill(address)) {
+        Err(Trouble::Gone) => Ok(()),
+        result => result,
+    };
     std::thread::scope(|scope| {
         let all: Vec<_> = addresses
             .iter()
             .map(|a| scope.spawn(move || close(a.as_ref())))
             .collect();
-        all.into_iter().all(|one| one.join().unwrap_or(false))
+        let broke_off = |_| Err(Trouble::Refused("closing a tab broke off".into()));
+        all.into_iter()
+            .try_for_each(|one| one.join().unwrap_or_else(broke_off))
     })
 }
 

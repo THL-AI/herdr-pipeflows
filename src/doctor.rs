@@ -208,12 +208,12 @@ impl Doctor {
     fn stop(&mut self) -> Result<String, String> {
         herdr::write(&self.address, "work")?;
         self.says("working")?;
-        herdr::interrupt(&self.address);
+        herdr::interrupt(&self.address)?;
         self.says("idle").map(|_| String::new())
     }
 
     fn end(&mut self) -> Result<String, String> {
-        herdr::close(&[&self.address]);
+        herdr::close(&[&self.address])?;
         until("it still runs", || match self.look() {
             Ok(_) => Ok(None),
             Err(Trouble::Gone) => Ok(Some(String::new())),
@@ -223,8 +223,7 @@ impl Doctor {
 
     /// Ends the program and takes it out of Herdr's list.
     fn leave(&self) -> Result<String, String> {
-        herdr::close(&[&self.name]);
-        match herdr::remove(&self.name) {
+        match herdr::close(&[&self.name]).and_then(|()| herdr::remove(&self.name)) {
             Ok(()) | Err(Trouble::Gone) => Ok(String::new()),
             Err(why) => Err(format!(
                 "{} may still be in Herdr: {}",

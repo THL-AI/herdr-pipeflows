@@ -9,12 +9,13 @@ use crate::awake::Awake;
 use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::ending::{ENDING, end_by_signals};
+use crate::herdr::{self, Trouble};
 use crate::inbox::{self, Parts};
 use crate::job::{By, Job, Outcome, Run, Status, clip, now};
 use crate::json::{list, text, texts};
 use crate::settings::Settings;
 use crate::timers::Switch;
-use crate::{clear, copy, folders, herdr, json, pipeline, prices, settings, state, tab, timers};
+use crate::{clear, copy, folders, json, pipeline, prices, settings, state, tab, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -74,8 +75,8 @@ enum Message {
     },
     /// The last screen of an agent is in its log, or could not be read. With the id of the job that the user started.
     Screen(String),
-    /// The tab with this address, of a `try` that came too late, is closed. False: Herdr was away for too long.
-    Closed(String, bool),
+    /// The tab with this address, of a `try` that came too late, is closed, or may still be open.
+    Closed(String, Result<(), Trouble>),
 }
 
 struct Service {
@@ -93,7 +94,7 @@ struct Service {
     /// as it could take the tab, and none is cleared up.
     reading: HashSet<String>,
     /// The tabs of a `try` that came after its job was cleared up, by address. None: a thread closes it now.
-    closing: HashMap<String, Option<bool>>,
+    closing: HashMap<String, Option<Result<(), Trouble>>>,
     /// The copies where a run has ended since git was last asked about them, by the job that the user started.
     touched: HashSet<String>,
     /// Those that a thread asks git about, or clears up, now.
@@ -443,17 +444,17 @@ impl Service {
                 self.closing.insert(address.into(), None);
                 let (address, sender) = (address.to_string(), self.sender.clone());
                 std::thread::spawn(move || {
-                    let is_closed = herdr::close(&[&address]);
-                    let _ = sender.send(Message::Closed(address, is_closed));
+                    let closed = herdr::close(&[&address]);
+                    let _ = sender.send(Message::Closed(address, closed));
                 });
                 false
             }
             Some(None) => false,
-            Some(Some(is_closed)) => {
-                if !is_closed {
-                    let text =
-                        "Herdr does not answer, so the tab with what you tried may still be open";
-                    self.tell(job, text, "you");
+            Some(Some(closed)) => {
+                if let Err(why) = closed {
+                    let why = why.words();
+                    let text = format!("{why}, so the tab with what you tried may still be open");
+                    self.tell(job, &text, "you");
                 }
                 self.closing.remove(address);
                 true
@@ -733,8 +734,8 @@ impl Service {
                 self.reading.remove(&root);
                 return;
             }
-            Message::Closed(address, is_closed) => {
-                self.closing.insert(address, Some(is_closed));
+            Message::Closed(address, closed) => {
+                self.closing.insert(address, Some(closed));
                 return;
             }
         };
