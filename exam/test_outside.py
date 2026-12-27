@@ -267,6 +267,23 @@ class Test(unittest.TestCase):
         s = self.state()
         self.assertEqual((s["stopped"], s["maxParallel"]), (False, 1))
 
+    def test_an_agent_may_not_start_jobs_or_change_timers(self):
+        id = self.begin(ONLY, answers=[{"sleep": 6}])
+        tab = self.called(1)[0]["term"]
+        self.until(lambda s: any(tab in j["terms"] for j in s["jobs"]))  # before that the engine does not know whose tab it is
+        self.timer("off", at="09:00", hook="p")
+        timer = self.until(lambda s: s["timetable"])[0]["id"]
+        file = self.repo / ".pipeflows/timers.json"
+        before = file.read_text()
+        for command in (["start", "--file", self.repo / ".pipeflows/p.json", "more"], ["timer", timer, "on"],
+                        ["timer-save", "--file", file, "on", '{"at": "10:00", "hook": "p"}'], ["timer-delete", timer]):
+            with self.subTest(command[0]):
+                self.assertIn("Only the user", self.run_(*command, code=1, HC_TERMINAL_ID=tab))
+        self.job(id, "done")
+        s = self.state()
+        self.assertEqual(file.read_text(), before)
+        self.assertEqual(([t["on"] for t in s["timetable"]], [j["id"] for j in s["jobs"]]), ([False], [id]))
+
     def test_the_service_starts_again_while_an_agent_works(self):
         f = self.file("p", ONLY)
         self.answers({"sleep": 2.5})

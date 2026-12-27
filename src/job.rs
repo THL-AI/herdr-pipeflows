@@ -138,7 +138,8 @@ pub struct Job {
     /// It is over, but not all of its last commands have run. Until then it keeps its place.
     #[serde(default)]
     pub is_leaving: bool,
-    /// It is over, but its copy of the project is not cleared up yet. Until then others see it as working, and it keeps its place.
+    /// It is over, but its tabs, its TMPDIR and its copy of the project are not cleared up yet. Until then others see it as working,
+    /// and it keeps its place.
     #[serde(default)]
     pub is_clearing: bool,
     pub since: f64,

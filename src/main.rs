@@ -2,6 +2,7 @@ mod agent;
 mod beside;
 mod card;
 mod check;
+mod clear;
 mod command;
 mod copy;
 mod doctor;
