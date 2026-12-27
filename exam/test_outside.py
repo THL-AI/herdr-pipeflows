@@ -212,6 +212,15 @@ class Test(unittest.TestCase):
         self.run_("hook", "part", "--set", "n=8", "--title", "Eight")  # its own name
         self.until(lambda s: any(j["title"] == "Eight" and j["status"] == "done" for j in s["jobs"]))
 
+    def test_a_hook_with_an_empty_input_starts_nothing(self):
+        self.file("part", HOOK, inputs={"n": "x"})
+        self.serve()
+        self.run_("hook", "part", "--set", "n= ")
+        s = self.until(lambda s: s if any("did not start part" in e["text"] and e["level"] == "back" for e in s["feed"]) else None)
+        self.assertEqual(s["jobs"], [])
+        self.run_("hook", "part", "--set", "n=8")
+        self.until(lambda s: [j["status"] for j in s["jobs"]] == ["done"])
+
     def test_timers(self):
         f = self.file("part", {**HOOK, "run": "echo \"$IN_N\"; exit 1", "else": "end"}, inputs={"n": "x"})
         self.serve()
