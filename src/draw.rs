@@ -1,5 +1,6 @@
 //! The drawing of a valid pipeline: as text for `check`, and as nodes for the panel.
 
+use crate::job::one_line;
 use crate::json::{fits, has, list, text, texts};
 use crate::pipeline::{END, inputs, needs, ways};
 use serde_json::{Value, json};
@@ -125,7 +126,7 @@ pub fn draw(p: &Value) -> String {
         };
         let mut does = match e["hook"].as_str() {
             Some(hook) => format!("pulls the hook {hook}"),
-            None => format!("runs: {}", start(&shown(text(e, "run")), 80)),
+            None => format!("runs: {}", one_line(&shown(text(e, "run")), 80)),
         };
         if has(e, "title") {
             does = format!("{}, {does}", text(e, "title"));
@@ -152,7 +153,7 @@ fn draw_step<'a>(steps: &'a [Value], i: usize, title: impl Fn(&str) -> &'a str) 
         _ if has(s, "run") => ("⇉", format!("runs: {}", shown(text(s, "run")))),
         _ => ("⇉", text(s, "do").to_string()),
     };
-    let note = start(note.trim().lines().next().unwrap_or(""), 90);
+    let note = one_line(note.trim().lines().next().unwrap_or(""), 90);
     let line = format!("  {mark} {:<24} {note}", text(s, "title"));
     let mut out = vec![line.trim_end().to_string()];
     if has(s, "agent") {
@@ -178,10 +179,6 @@ fn draw_step<'a>(steps: &'a [Value], i: usize, title: impl Fn(&str) -> &'a str) 
         out.push(format!("    {when} → {}", title(t)));
     }
     out
-}
-
-fn start(text: &str, characters: usize) -> String {
-    text.chars().take(characters).collect()
 }
 
 /// The first line of a command that says something, and how many more there are.

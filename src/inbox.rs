@@ -3,7 +3,7 @@
 
 use crate::command::as_text;
 use crate::herdr::{self, Trouble};
-use crate::job::{self, By, Job, now};
+use crate::job::{self, By, Job, now, one_line};
 use crate::json::{self, list, pairs, text};
 use crate::{folders, state, tab, timers};
 use serde_json::{Value, json};
@@ -253,7 +253,7 @@ fn checklist(text: &str) -> Vec<(String, String)> {
         let line = line.trim_start().trim_start_matches(['-', '*']);
         let (mark, item) = line.trim_start().strip_prefix('[')?.split_once(']')?;
         let mark = mark.to_lowercase();
-        let item: String = item.trim().chars().take(120).collect();
+        let item = one_line(item, 120);
         ([" ", ">", "x"].contains(&mark.as_str()) && !item.is_empty()).then_some((mark, item))
     };
     text.lines().filter_map(item).collect()

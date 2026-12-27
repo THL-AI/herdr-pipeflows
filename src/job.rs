@@ -216,7 +216,8 @@ pub fn now() -> f64 {
     since.unwrap_or_default().as_secs_f64()
 }
 
-/// A long text keeps its beginning and its end.
+/// For a long text of many lines, such as a report: it keeps its beginning and its end, with empty lines around the gap.
+/// For a short text there is `one_line`.
 pub fn clip(text: &str, characters: usize) -> String {
     let count = text.chars().count();
     if count <= characters {
@@ -226,6 +227,17 @@ pub fn clip(text: &str, characters: usize) -> String {
     let start: String = text.chars().take(half).collect();
     let end: String = text.chars().skip(count - half).collect();
     format!("{start}\n\n[...]\n\n{end}")
+}
+
+/// For a short text in a place of one line, such as a title or a summary: it keeps its beginning, and never has a line break.
+/// For a long text there is `clip`.
+pub fn one_line(text: &str, characters: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines.join(" ").chars().take(characters).collect()
 }
 
 /// What the command line, or a hook, says about a new job.
@@ -265,7 +277,7 @@ pub fn make(o: &Start) -> Result<Job, String> {
     let about = text(&p, "about");
     // What a timer gives is the same each time. The day tells its jobs apart.
     let dated = if o.by == By::Timer && has(&p, "input") {
-        let about: String = about.chars().take(70).collect();
+        let about = one_line(about, 70);
         format!("{about} · {}", timers::today())
     } else {
         String::new()
@@ -282,7 +294,7 @@ pub fn make(o: &Start) -> Result<Job, String> {
     .map(str::trim)
     .find(|l| !l.is_empty())
     .unwrap_or_default();
-    let title = title.chars().take(90).collect();
+    let title = one_line(title, 90);
     let id = new_id(text(&p, "name"));
     let mut job = new(id, &file, &p, title, results)?;
     (job.at, job.from) = (from, from);
@@ -760,6 +772,12 @@ mod tests {
     fn a_long_text_keeps_its_ends() {
         assert_eq!(clip("äöü", 3), "äöü");
         assert_eq!(clip("äbcdü", 4), "äb\n\n[...]\n\ndü");
+    }
+
+    #[test]
+    fn a_short_text_is_one_line_and_keeps_its_beginning() {
+        assert_eq!(one_line("äbcdü", 4), "äbcd");
+        assert_eq!(one_line(" ä  b\r\n\n  c\n", 9), "ä  b c");
     }
 
     /// As version 0.1.0 has written it, only with a refusal beside the card. Never change it: jobs like this wait on the disk

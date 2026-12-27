@@ -10,7 +10,7 @@ use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::ending::{ENDING, end_by_signals};
 use crate::inbox::{self, Parts};
-use crate::job::{By, Job, Outcome, Run, Status, clip, now};
+use crate::job::{By, Job, Outcome, Run, Status, clip, now, one_line};
 use crate::json::{list, text, texts};
 use crate::settings::Settings;
 use crate::timers::Switch;
@@ -840,7 +840,7 @@ impl Service {
             about,
         } = inbox::parts(command);
         let way = text(command, "way");
-        let mut summary: String = text(command, "summary").trim().chars().take(160).collect();
+        let mut summary = one_line(text(command, "summary"), 160);
         if summary.is_empty() {
             summary = format!(
                 "{}: {}",
