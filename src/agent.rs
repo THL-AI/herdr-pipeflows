@@ -3,7 +3,7 @@
 
 use crate::command::{Answer, Broken, LOOK, Task};
 use crate::herdr::{self, Look, Trouble};
-use crate::job::{Job, Outcome, Tab};
+use crate::job::{Job, Outcome, Tab, one_line};
 use crate::json::text;
 use crate::settings::Settings;
 use crate::{folders, prompt, tab};
@@ -380,7 +380,7 @@ impl Agent {
     }
 
     fn says(&mut self, words: &str) {
-        let words: String = words.chars().take(160).collect();
+        let words = one_line(words, 160);
         if !words.is_empty() && words != self.said {
             self.said = words.clone();
             (self.tell)(News::Said(words));
