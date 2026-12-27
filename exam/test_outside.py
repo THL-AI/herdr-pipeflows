@@ -577,6 +577,15 @@ class Test(unittest.TestCase):
         self.until(lambda s: s["stopped"])
         self.assertEqual(self.tabs(), [log], "it is there to be read")
 
+    def test_the_log_shows_the_last_command(self):
+        first, second = ({"id": n, "title": n.title(), "kind": "check", "needs": ["input"], "gives": f"{n}-out", "run": f"echo {n.upper()}"} for n in ("first", "second"))
+        id = self.begin(first, second)
+        self.job(id, "done")
+        screen = self.d / "terms" / self.run_("log", id) / "screen"
+        self.until(lambda s: re.search("FIRST|SECOND", screen.read_text()))
+        self.assertIn("SECOND", screen.read_text())
+        self.assertNotIn("FIRST", screen.read_text())
+
     # -- the copy of the project
 
     SEE = {"id": "see", "title": "See", "kind": "check", "needs": ["input"], "gives": "seen", "run": "cat .env app/one/.env deps && git status --short", "else": "end"}
