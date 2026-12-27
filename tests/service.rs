@@ -1846,3 +1846,87 @@ fn a_single_pipeline_with_hooks_and_a_caller() {
         (is_all && log() == "done\ndone\nstarted\ndone\n").then_some(())
     });
 }
+
+/// What the exam does not try of timers: the switch outlives the service, a changed timer waits for its next time,
+/// and nothing is pulled while all is stopped or the project is closed.
+#[test]
+fn a_timer_that_was_changed_stopped_and_deleted() {
+    let d = folder("timers");
+    make_repo(&d);
+    let file = "shop/.pipeflows/timers.json";
+    let command = format!("echo x >> '{}'; false", d.join("log").display());
+    let step = step("a", json!({"run": command, "else": "end"}));
+    let p = json!({"name": "p", "about": "Looks", "input": "x", "steps": [step]});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let ok = |args: &[&str]| {
+        let (code, out, err) = run(&d, args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        out
+    };
+    let pulls = || fs::read_to_string(d.join("log")).unwrap_or_default().len() / 2;
+    let timer = |what: &str, test: &dyn Fn(&Value) -> bool| {
+        until(what, || {
+            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+            let state: Value = serde_json::from_str(&state).unwrap();
+            state["timetable"].get(0).filter(|t| test(t)).cloned()
+        })
+    };
+    let mut service = serve(&d);
+    ok(&[
+        "timer-save",
+        "--file",
+        file,
+        "on",
+        r#"{"every": "1h", "hook": "p"}"#,
+    ]);
+    let first = timer("it pulls at once", &|t| t["last"].is_number());
+    until("its job runs", || (pulls() == 1).then_some(()));
+    let about = until("one that failed stays", || {
+        let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let job = &state["jobs"][0];
+        (job["status"] == "done").then(|| job["title"].as_str().unwrap().to_string())
+    });
+    assert!(about.starts_with("Looks · "), "{about}");
+    assert!(feed(&d, "plain").contains(&"The timer started p from a".to_string()));
+
+    let id = first["id"].as_str().unwrap();
+    let other = r#"{"every": "2h", "hook": "p"}"#;
+    ok(&["timer-save", "--file", file, "--instead", id, "on", other]);
+    let second = timer("it is still on", &|t| t["every"] == "2h" && t["on"] == true);
+    assert_eq!(second["last"], Value::Null);
+    assert!(second["next"].as_f64() > first["next"].as_f64());
+    let (code, _, err) = run(
+        &d,
+        &["timer-save", "--file", file, "--instead", id, "on", other],
+    );
+    assert_eq!((code, err.contains("no such timer")), (1, true), "{err}");
+
+    // Off and on again would pull at once, but not while all is stopped, and not in a project that is closed.
+    let id = second["id"].as_str().unwrap();
+    service.end("-TERM");
+    let service = serve(&d);
+    assert!(ok(&["timers"]).contains(&format!("{id}  on   shop  every 2 h  → p")));
+    ok(&["stop"]);
+    ok(&["timer", id, "off"]);
+    ok(&["timer", id, "on"]);
+    timer("it is due", &|t| {
+        t["next"].as_f64() < second["next"].as_f64() && t["on"] == true
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(pulls(), 1);
+    fs::write(d.join("home/open.json"), "[]").unwrap();
+    ok(&["continue"]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(pulls(), 1);
+    fs::remove_file(d.join("home/open.json")).unwrap();
+    until("it makes up for that once", || (pulls() == 2).then_some(()));
+
+    ok(&["timer-delete", id]);
+    assert_eq!(fs::read_to_string(d.join(file)).unwrap(), "[]\n");
+    until("nothing is kept of it", || {
+        (fs::read_to_string(d.join("home/timers.json")).unwrap() == "{}\n").then_some(())
+    });
+    drop(service);
+    assert_eq!(pulls(), 2);
+}
