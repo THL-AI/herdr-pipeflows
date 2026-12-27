@@ -5,7 +5,7 @@ use crate::command::as_text;
 use crate::herdr::{self, Trouble};
 use crate::job::{Job, now};
 use crate::json::{self, list, pairs, text};
-use crate::{agent, folders, pipeline, state, timers};
+use crate::{folders, pipeline, state, tab, timers};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -149,17 +149,7 @@ pub fn log(id: &str) -> Result<String, String> {
     let last = logs.map(|f| f.path()).max();
     let last = last.ok_or("Nothing has been printed yet.")?;
     let argv = ["tail", "-n", "+1", "-F", &last.to_string_lossy()].map(String::from);
-    let (space, tab) = (format!("pl-{}", job.root), format!("pl-{id}-{LOG}"));
-    let name = agent::name(&format!("{id}/{LOG}"));
-    let address = herdr::start(&name, &space, &tab, &folders::home(), &argv);
-    let address = address.map_err(|why| match why {
-        Trouble::Gone => "Herdr does not know the new tab".into(),
-        Trouble::Away(why) | Trouble::Refused(why) => why,
-    })?;
-    send(&json!({"cmd": "log", "job": id, "address": address}))?;
-    let title = job.title.chars().take(40).collect();
-    let _ = herdr::name(space, title, tab, "Output".into()).join();
-    Ok(address)
+    open_tab(&job, "log", LOG, "Output", &folders::home(), &argv)
 }
 
 /// `pipeflows try`: starts what the card asks the user to look at, in a tab of the job.
@@ -171,21 +161,32 @@ pub fn try_it(id: &str) -> Result<String, String> {
     let command = text(&job.steps[job.at], "try");
     let after = "bash -c -- \"$0\"; echo; echo 'It has ended. You can close this tab.'; exec bash";
     let argv = ["bash", "-c", after, command].map(String::from);
+    let folder = folders::work(&job.root);
     // A capital letter, as no step is called so.
-    let (space, tab) = (format!("pl-{}", job.root), format!("pl-{id}-Try"));
-    let name = agent::name(&format!("{id}/Try"));
-    let address = herdr::start(&name, &space, &tab, &folders::work(&job.root), &argv);
-    let address = address.map_err(|why| match why {
-        Trouble::Refused(why) | Trouble::Away(why) => why,
-        Trouble::Gone => "The tab was gone at once.".into(),
+    open_tab(&job, "try", "Try", "Try it", &folder, &argv)
+}
+
+/// Opens a tab of the job for the user, prints its address and tells it to the service, which closes the tab with the job.
+/// `step` stands for the tab among those of the steps, and `title` is what the user reads there.
+fn open_tab(
+    job: &Job,
+    command: &str,
+    step: &str,
+    title: &str,
+    folder: &Path,
+    argv: &[String],
+) -> Result<String, String> {
+    let names = tab::names(job, step);
+    let start = || herdr::start(&names.name, &names.space, &names.id, folder, argv);
+    let address = herdr::again(start).map_err(|why| match why {
+        Trouble::Away(_) => "Herdr does not answer. Try again in a moment.".into(),
+        why => String::from(why),
     })?;
-    // The service closes the tab with the job.
-    send(&json!({"cmd": "try", "job": id, "address": address}))?;
+    send(&json!({"cmd": command, "job": job.id, "address": address}))?;
     // Whoever has asked for the address need not wait for the names.
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{address}").and_then(|()| out.flush());
-    let title = job.title.chars().take(40).collect();
-    let _ = herdr::name(space, title, tab, "Try it".into()).join();
+    let _ = herdr::name(names.space, names.title, names.id, title.into()).join();
     Ok(String::new())
 }
 

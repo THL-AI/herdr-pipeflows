@@ -19,6 +19,7 @@ mod prompt;
 mod rehearse;
 mod service;
 mod state;
+mod tab;
 mod timers;
 
 use std::io::Write;

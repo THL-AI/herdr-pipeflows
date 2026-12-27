@@ -1538,6 +1538,71 @@ fn a_command_that_is_cancelled_is_over_first_and_its_log_is_closed() {
     assert!(!is_alive(&agents(&d)[0]));
 }
 
+#[test]
+fn log_and_try_wait_while_herdr_is_away() {
+    let d = folder("away");
+    let _agents = Agents(&d);
+    let _service = serve_agents(&d, json!([]));
+    make_repo(&d);
+    let steps = json!([
+        {"id": "a", "title": "A", "kind": "check", "needs": ["input"], "gives": "a-out", "run": "echo looks"},
+        {"id": "ok", "title": "Ok", "kind": "human", "needs": ["a-out"], "gives": "ok-out", "ask": "Fine?", "try": "sleep 60"},
+    ]);
+    let p = json!({"name": "p", "about": "x", "input": "x", "steps": steps});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "x"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    let space = job(&d, id, "waiting")["space"].clone();
+    let away = |seconds: f64| {
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        let end = now.as_secs_f64() + seconds;
+        fs::write(d.join("lost"), end.to_string()).unwrap();
+    };
+    let open = |what: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
+        command
+            .args([what, id])
+            .env("PIPEFLOWS_HOME", d.join("home"));
+        command.env("FAKE", &d).env("PIPEFLOWS_HC", d.join("hc"));
+        command.env("PIPEFLOWS_APP", "true");
+        command.output().unwrap()
+    };
+
+    for (what, address, tab) in [("log", "t1", "+log"), ("try", "t2", "Try")] {
+        away(2.0);
+        let done = open(what);
+        let err = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{what}: {err}");
+        assert_eq!(done.stdout, format!("{address}\n").as_bytes());
+        let meta = fs::read_to_string(d.join(format!("terms/{address}/meta"))).unwrap();
+        let meta: Value = serde_json::from_str(&meta).unwrap();
+        let space = format!("herdr.space={}", space.as_str().unwrap());
+        let labels = json!([space, format!("herdr.tab=pl-{id}-{tab}")]);
+        assert_eq!(meta["labels"], labels);
+    }
+
+    away(60.0);
+    std::thread::scope(|scope| {
+        for what in ["log", "try"] {
+            scope.spawn(move || {
+                let done = open(what);
+                assert_eq!(done.status.code(), Some(1), "{what}");
+                let err = String::from_utf8_lossy(&done.stderr);
+                assert_eq!(err, "Herdr does not answer. Try again in a moment.\n");
+            });
+        }
+    });
+
+    // The service knows both tabs.
+    away(0.0);
+    assert_eq!(run(&d, &["cancel", id]).0, 0);
+    job(&d, id, "cancelled");
+    until("the tabs are closed", || {
+        (!agents(&d).iter().any(|pid| is_alive(pid))).then_some(())
+    });
+}
+
 /// The texts of the feed with this level, the newest first.
 fn feed(d: &Path, level: &str) -> Vec<String> {
     let text = fs::read_to_string(d.join("home/state.json")).unwrap();
