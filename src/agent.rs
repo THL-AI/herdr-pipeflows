@@ -5,7 +5,7 @@ use crate::command::{Answer, Broken, LOOK, Task};
 use crate::herdr::{self, Look, Trouble};
 use crate::job::{Job, Outcome, Tab};
 use crate::json::text;
-use crate::service::Settings;
+use crate::settings::Settings;
 use crate::{folders, prompt, tab};
 use regex_lite::Regex;
 use std::fs;

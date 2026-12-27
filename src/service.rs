@@ -4,11 +4,15 @@ use crate::agent::{Agent, Need, News};
 use crate::awake::Awake;
 use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
+use crate::ending::{ENDING, end_by_signals};
 use crate::inbox::{self, Parts};
 use crate::job::{By, Job, Outcome, Refusal, Run, Status, clip, now};
 use crate::json::{has, list, text, texts};
+use crate::settings::Settings;
 use crate::timers::Switch;
-use crate::{clear, copy, folders, herdr, job, json, notice, pipeline, prices, state, tab, timers};
+use crate::{
+    clear, copy, folders, herdr, job, json, notice, pipeline, prices, settings, state, tab, timers,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,24 +25,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-/// Set by the signals of `end_by_signals`.
-pub static ENDING: AtomicBool = AtomicBool::new(false);
-
 const TICK: Duration = Duration::from_millis(500);
 
 /// How often the prices of jobs that are over are kept. Agents delete a conversation after weeks.
 const KEEP: Duration = Duration::from_secs(600);
-
-/// The numbers of INTERFACE.md, "Settings".
-#[derive(Clone, Copy)]
-pub struct Settings {
-    pub max_parallel: u64,
-    pub step_minutes: f64,
-    pub silent_minutes: f64,
-    pub quiet_seconds: f64,
-    pub poll_seconds: f64,
-    limit_minutes: f64,
-}
 
 /// A step that runs now.
 pub struct Running {
@@ -170,46 +160,6 @@ pub fn serve() -> Result<String, String> {
     result.and(service.save()).map(|()| String::new())
 }
 
-fn settings_file() -> PathBuf {
-    folders::home().join("settings.json")
-}
-
-/// From now on Ctrl-C and `kill` only set `ENDING`, so that there is time to clean up.
-pub fn end_by_signals() {
-    extern "C" fn end(_: libc::c_int) {
-        ENDING.store(true, Ordering::Relaxed);
-    }
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: all that the handler does is to set an atomic.
-        unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
-    }
-}
-
-fn settings() -> Result<Settings, String> {
-    let file = settings_file();
-    let all = json::read_or(&file, json!({}))?;
-    let wrong = |what: &str| format!("{}: {what}", file.display());
-    if !all.is_object() {
-        return Err(wrong("it must hold an object"));
-    }
-    let max_parallel = all.get("maxParallel").map_or(Some(1), Value::as_u64);
-    let number = |name: &str, without: f64| {
-        let n = all.get(name).map_or(Some(without), Value::as_f64);
-        n.filter(|n| *n > 0.0)
-            .ok_or(wrong(&format!("`{name}` must be a number above 0")))
-    };
-    Ok(Settings {
-        max_parallel: max_parallel
-            .filter(|n| (1..=9).contains(n))
-            .ok_or(wrong("`maxParallel` must be 1 to 9"))?,
-        step_minutes: number("stepMinutes", 90.0)?,
-        silent_minutes: number("silentMinutes", 20.0)?,
-        quiet_seconds: number("quietSeconds", 10.0)?,
-        poll_seconds: number("pollSeconds", 1.0)?,
-        limit_minutes: number("limitMinutes", 30.0)?,
-    })
-}
-
 fn control_file() -> PathBuf {
     folders::home().join("control.json")
 }
@@ -264,7 +214,7 @@ impl Service {
         }
         let (sender, messages) = mpsc::channel();
         let mut service = Service {
-            settings: settings()?,
+            settings: settings::read()?,
             jobs,
             saved,
             running: HashMap::new(),
@@ -770,7 +720,7 @@ impl Service {
     /// Fewer places stop nothing: what works goes on, and the next one waits longer.
     fn parallel(&mut self, n: u64) -> Result<(), String> {
         self.settings.max_parallel = n;
-        let file = settings_file();
+        let file = settings::file();
         let mut all = json::read_or(&file, json!({}))?;
         let fields = all.as_object_mut();
         let fields = fields.ok_or(format!("{}: it must hold an object", file.display()))?;
