@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-/// Set by the signals that end the service.
-static ENDING: AtomicBool = AtomicBool::new(false);
+/// Set by the signals of `end_by_signals`.
+pub static ENDING: AtomicBool = AtomicBool::new(false);
 
 const TICK: Duration = Duration::from_millis(500);
 
@@ -70,13 +70,7 @@ pub fn serve() -> Result<String, String> {
     lock.try_lock()
         .map_err(|e| format!("a service runs in {} already ({e})", home.display()))?;
     let mut service = Service::load()?;
-    extern "C" fn end(_: libc::c_int) {
-        ENDING.store(true, Ordering::Relaxed);
-    }
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: all that the handler does is to set an atomic.
-        unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
-    }
+    end_by_signals();
     // Beside the work, as it may read a lot. It ends with the service.
     std::thread::spawn(|| {
         loop {
@@ -100,6 +94,17 @@ pub fn serve() -> Result<String, String> {
         result = result.and(ended);
     }
     result.and(service.save()).map(|()| String::new())
+}
+
+/// From now on Ctrl-C and `kill` only set `ENDING`, so that there is time to clean up.
+pub fn end_by_signals() {
+    extern "C" fn end(_: libc::c_int) {
+        ENDING.store(true, Ordering::Relaxed);
+    }
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: all that the handler does is to set an atomic.
+        unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
+    }
 }
 
 fn settings() -> Result<Settings, String> {
