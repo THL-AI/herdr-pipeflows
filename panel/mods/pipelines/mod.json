@@ -1,0 +1,4 @@
+{ "place": "none", "title": "Pipelines", "overlay": { "kind": "popup", "width": 1, "height": 1 },
+  "palette": [
+    { "title": "Pipelines", "command": "mod.open", "args": { "name": "pipelines" }, "words": "jobs cards agents waiting" }
+  ] }
