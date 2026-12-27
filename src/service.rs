@@ -1117,6 +1117,7 @@ impl Service {
         job.reply.clear();
         job.at = at.min(job.steps.len());
         if job.at < job.steps.len() {
+            job.unreached.remove(text(&job.steps[job.at], "id"));
             job.arrive();
         } else {
             self.finish(job, Status::Done);
@@ -1167,6 +1168,7 @@ impl Service {
             let text = format!("{title} sent it back to {}", text(&job.steps[to], "title"));
             self.tell(job, &text, "back");
         }
+        job.unreached.insert(id.into());
         self.move_to(job, to);
         job.feedback = why;
     }

@@ -4,7 +4,7 @@ use crate::json::{has, list, pairs, text, texts};
 use crate::{folders, inbox, pipeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,6 +90,9 @@ pub struct Job {
     /// Only this is compared with `back.max`. How often it has sent back in all: `sent_back`.
     #[serde(default)]
     pub rounds: BTreeMap<String, u64>,
+    /// Ids of the steps that have sent back and were not reached again yet.
+    #[serde(default)]
+    pub unreached: BTreeSet<String>,
     /// Each time that something was to go back: `from` and `to` (ids of steps), `why`, `at`, and whether that was `by_user`.
     /// `to` is null when it was once too often and the user was asked instead.
     pub returns: Vec<Value>,
@@ -323,6 +326,7 @@ fn new(
         reply: String::new(),
         interrupted: false,
         rounds: BTreeMap::new(),
+        unreached: BTreeSet::new(),
         returns: vec![],
         last_return: None,
         refused: None,
