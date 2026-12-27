@@ -11,6 +11,7 @@ mod herdr;
 mod inbox;
 mod job;
 mod json;
+mod notice;
 mod numbers;
 mod pipeline;
 mod prices;
