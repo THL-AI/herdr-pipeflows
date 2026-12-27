@@ -71,7 +71,7 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
 }
 
 /// It is fine when there was nothing to remove.
-fn gone(removed: io::Result<()>) -> io::Result<()> {
+pub fn gone(removed: io::Result<()>) -> io::Result<()> {
     removed.or_else(|e| match e.kind() {
         io::ErrorKind::NotFound => Ok(()),
         _ => Err(e),
