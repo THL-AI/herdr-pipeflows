@@ -472,6 +472,11 @@ fn slow_git(d: &Path) -> PathBuf {
         d = d.display(),
         real = format_args!("{} \"$@\"", real.trim()),
     );
+    put_git(d, &script)
+}
+
+/// Makes this script the git of a service. Returns the PATH where it comes first.
+fn put_git(d: &Path, script: &str) -> PathBuf {
     let bin = d.join("bin");
     fs::create_dir_all(&bin).unwrap();
     fs::write(bin.join("git"), script).unwrap();
@@ -768,6 +773,32 @@ fn a_copy_that_git_does_not_clear_up_in_time() {
         old.display()
     );
     assert!(state.contains(&said));
+}
+
+/// Git reads what it knows of all worktrees before it moves or removes one, and gives up when one of them goes meanwhile.
+#[test]
+fn a_copy_goes_while_git_removes_another_one() {
+    let d = folder("both-go");
+    make_repo(&d);
+    let real = in_shop(&d, "command -v git");
+    // Each of the two fails once, in the words of git when that happens.
+    let script = format!(
+        r#"#!/bin/bash
+        if [[ "$1 $2" =~ ^worktree\ (move|remove)$ ]] && mkdir "{d}/failed-$2"; then
+          echo "fatal: failed to read .git/worktrees/2/commondir: No such file or directory" >&2
+          exit 128
+        fi
+        exec {real} "$@""#,
+        d = d.display(),
+        real = real.trim(),
+    );
+    let path = put_git(&d, &script);
+    let _service = serve_with(&d, &[("PATH", &path)]);
+    let id = start(&d, &["true"], &["x"]);
+    job(&d, &id, "done");
+    assert!(d.join("failed-move").exists() && d.join("failed-remove").exists());
+    assert_eq!(in_shop(&d, "git worktree list").lines().count(), 1);
+    assert!(!kept(&d, &id) && !d.join(format!("home/work/{id}.old")).exists());
 }
 
 #[test]

@@ -112,6 +112,22 @@ fn pause(time: Duration, stop: &AtomicBool) -> Result<(), Broken> {
     }
 }
 
+/// Moves or removes a worktree. For that git first reads what it knows of all of them, and gives up when another one goes or comes
+/// meanwhile: two jobs may end at the same moment, and a step or the user may do such a thing too. Then it is tried again.
+fn change(git: &Git, repo: &Path, args: &[&str]) -> Result<String, Broken> {
+    let args = [&["worktree"], args].concat();
+    let mut waits = [100, 300, 1000, 3000].into_iter();
+    loop {
+        match (git.ask(repo, &args), waits.next()) {
+            // It names a file there then. We go by that, as the words are in the language of the user.
+            (Err(Broken::Error(why)), Some(wait)) if why.contains("/worktrees/") => {
+                pause(Duration::from_millis(wait), git.stop)?;
+            }
+            (done, _) => return done,
+        }
+    }
+}
+
 /// Deletes what is left of copies that were on their way out when the service was killed. What cannot be deleted stays.
 fn clear_old(git: &Git, id: &str, repo: &Path) -> Result<(), Broken> {
     let old = folders::old(id);
@@ -120,8 +136,7 @@ fn clear_old(git: &Git, id: &str, repo: &Path) -> Result<(), Broken> {
         let _ = fs::remove_dir_all(&left);
         // Git may still know it, or not any more.
         let left = left.to_string_lossy();
-        let forget = ["worktree", "remove", "-f", "-f", &left];
-        if let Err(Broken::Stopped) = git.ask(repo, &forget) {
+        if let Err(Broken::Stopped) = change(git, repo, &["remove", "-f", "-f", &left]) {
             return Err(Broken::Stopped);
         }
     }
@@ -357,7 +372,7 @@ fn put_away(
         return kept(&work, false);
     }
     let (from_text, to_text) = (work.to_string_lossy(), to.to_string_lossy());
-    match git.ask(repo, &["worktree", "move", &from_text, &to_text]) {
+    match change(&git, repo, &["move", &from_text, &to_text]) {
         Ok(_) => {}
         Err(Broken::Stopped) => return Err(Broken::Stopped),
         Err(why) => {
@@ -377,13 +392,13 @@ fn put_away(
         Err(_) => Some(true),
     };
     if let Some(is_late) = is_late {
-        let _ = git.ask(repo, &["worktree", "move", &to_text, &from_text]);
+        let _ = change(&git, repo, &["move", &to_text, &from_text]);
         let place = if work.exists() { &work } else { &to };
         return kept(place, is_late);
     }
     // From here on files are missing in it, so it never goes back, however this ends. `--force`: git would look
     // again first, and when it is stopped then nobody knows whether the copy is still whole.
-    match slow.ask(repo, &["worktree", "remove", "--force", &to_text]) {
+    match change(&slow, repo, &["remove", "--force", &to_text]) {
         Err(Broken::Stopped) => Err(Broken::Stopped),
         _ => Ok(None), // what could not be deleted are leftovers
     }
