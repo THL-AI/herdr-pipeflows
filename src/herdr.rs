@@ -18,6 +18,15 @@ pub enum Trouble {
     Refused(String),
 }
 
+impl From<Trouble> for String {
+    fn from(why: Trouble) -> String {
+        match why {
+            Trouble::Gone => "the program is not in its tab any more".into(),
+            Trouble::Away(why) | Trouble::Refused(why) => why,
+        }
+    }
+}
+
 /// What the program in a tab says about itself.
 #[derive(Clone, PartialEq)]
 pub struct Look {
@@ -26,6 +35,15 @@ pub struct Look {
     pub said: String,
     /// Goes up each time when it stops working.
     pub turn: u64,
+}
+
+pub fn core_program() -> PathBuf {
+    installed("PIPEFLOWS_HC", "herdr-core")
+}
+
+/// The window. The engine can do without it.
+pub fn app_program() -> PathBuf {
+    installed("PIPEFLOWS_APP", "herdr-app")
 }
 
 fn installed(variable: &str, name: &str) -> PathBuf {
@@ -39,11 +57,11 @@ fn installed(variable: &str, name: &str) -> PathBuf {
 }
 
 fn core(args: &[&str], seconds: u64) -> Result<String, Trouble> {
-    call(&installed("PIPEFLOWS_HC", "herdr-core"), args, seconds)
+    call(&core_program(), args, seconds)
 }
 
 /// What a program prints. It gets so many seconds.
-fn call(path: &Path, args: &[&str], seconds: u64) -> Result<String, Trouble> {
+pub fn call(path: &Path, args: &[&str], seconds: u64) -> Result<String, Trouble> {
     let what = format!("{} {}", path.display(), args[0]);
     let mut command = program(&path.to_string_lossy());
     command
@@ -141,6 +159,11 @@ pub fn read(address: &str, seconds: u64) -> Result<String, Trouble> {
     core(&["read", address, "--lines", "1000"], seconds)
 }
 
+/// Takes a program that is over out of Herdr's list.
+pub fn remove(address: &str) -> Result<(), Trouble> {
+    core(&["rm", address], 10).map(|_| ())
+}
+
 fn kill(address: &str) -> Result<(), Trouble> {
     core(&["kill", address], 10).map(|_| ())
 }
@@ -184,11 +207,14 @@ pub fn close(addresses: &[&str]) -> bool {
 pub fn name(space: String, title: String, tab: String, step: String) -> JoinHandle<()> {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500)); // the window has to see the tab first
-        let app = installed("PIPEFLOWS_APP", "herdr-app");
-        for (what, id, name) in [("space", space, title), ("tab", tab, step)] {
-            let what = format!("{what}.rename");
-            let which = json!({"id": id, "name": name}).to_string();
-            let _ = call(&app, &["do", &what, &which], 20);
-        }
+        let _ = rename("space", &space, &title);
+        let _ = rename("tab", &tab, &step);
     })
+}
+
+/// Names a `space` or a `tab`.
+pub fn rename(what: &str, id: &str, name: &str) -> Result<(), Trouble> {
+    let what = format!("{what}.rename");
+    let which = json!({"id": id, "name": name}).to_string();
+    call(&app_program(), &["do", &what, &which], 20).map(|_| ())
 }

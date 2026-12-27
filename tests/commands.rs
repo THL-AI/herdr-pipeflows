@@ -5,7 +5,9 @@ mod help;
 use help::{command, folder, pipeline, run};
 use serde_json::{Value, json};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 
 fn list(d: &Path) -> Vec<Value> {
     let (code, out, err) = run(d, &["list"]);
@@ -100,4 +102,43 @@ fn a_timer_says_its_hours() {
         check(json!({"every": "1h", "between": ["09:00", "10:00", "11:00"], "hook": "next"}));
     assert_eq!(code, 1);
     assert!(err.contains("holds two different times"), "{err}");
+}
+
+/// Runs the doctor with this program in the place of herdr-core, and never with the real Herdr.
+fn doctor(d: &Path, core: &Path) -> (i32, String) {
+    let done = Command::new(env!("CARGO_BIN_EXE_pipeflows"))
+        .arg("doctor")
+        .env("PIPEFLOWS_HOME", d.join("home"))
+        .env("PIPEFLOWS_HC", core)
+        .env("PIPEFLOWS_APP", "/nowhere")
+        .output()
+        .unwrap();
+    let out = String::from_utf8(done.stdout).unwrap();
+    (done.status.code().unwrap(), out)
+}
+
+#[test]
+fn the_doctor_says_what_is_wrong() {
+    let d = folder("doctor");
+    let (code, out) = doctor(&d, Path::new("/nowhere"));
+    assert_eq!(code, 1);
+    assert!(out.contains("WRONG  Herdr's core"), "{out}");
+    assert!(out.contains("WRONG  the service"), "{out}");
+    assert!(!out.contains("starts a program"), "{out}");
+}
+
+#[test]
+fn the_doctor_cleans_up_after_a_start_that_failed() {
+    let d = folder("doctor-start");
+    let core = d.join("hc");
+    let script = "#!/bin/sh\necho \"$1 $2\" >> \"$0.log\"\n[ \"$1\" != run ]\n";
+    fs::write(&core, script).unwrap();
+    fs::set_permissions(&core, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, out) = doctor(&d, &core);
+    assert_eq!(code, 1);
+    assert!(out.contains("WRONG  starts a program in a tab"), "{out}");
+    let log = fs::read_to_string(d.join("hc.log")).unwrap();
+    let (_, after) = log.split_once("run --bg\n").expect("it was started");
+    assert!(after.starts_with("kill pl-doctor-"), "{log}");
+    assert!(after.contains("\nrm pl-doctor-"), "{log}");
 }
