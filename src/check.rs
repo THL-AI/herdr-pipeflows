@@ -6,16 +6,17 @@ use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn check(file: &Path) -> Result<String, String> {
     let file = folders::whole(file)?;
     let folder = file.parent().unwrap_or(&file);
+    let project = folders::of_project(folder)?;
     let is_timers = file.file_name().is_some_and(|n| n == timers::FILE);
     let mut out = if is_timers {
-        check_timers(&file, folder)
+        check_timers(&file, folder, &project)
     } else {
-        check_pipeline(&file, folder)
+        check_pipeline(&file, folder, &project)
     }
     .map_err(|bad| format!("Not valid yet:\n- {}", bad.join("\n- ")))?;
     if !folders::remember(folder)? {
@@ -26,13 +27,18 @@ pub fn check(file: &Path) -> Result<String, String> {
     Ok(out.join("\n\n"))
 }
 
-fn check_timers(file: &Path, folder: &Path) -> Result<Vec<String>, Vec<String>> {
+/// `project`: all folders of the project, as a hook is known in all of them.
+fn check_timers(
+    file: &Path,
+    folder: &Path,
+    project: &[PathBuf],
+) -> Result<Vec<String>, Vec<String>> {
     if !file.exists() {
         return Err(vec!["there is no such file".into()]);
     }
     let mut out = vec![];
     for t in timers::read(folder)? {
-        let starts = starts(folder, text(&t, "hook"), &t, true);
+        let starts = starts(project, text(&t, "hook"), &t, true);
         out.push(format!("◷ {}\n  {starts}", timers::words(&t)));
     }
     if out.is_empty() {
@@ -41,7 +47,11 @@ fn check_timers(file: &Path, folder: &Path) -> Result<Vec<String>, Vec<String>> 
     Ok(out)
 }
 
-fn check_pipeline(file: &Path, folder: &Path) -> Result<Vec<String>, Vec<String>> {
+fn check_pipeline(
+    file: &Path,
+    folder: &Path,
+    project: &[PathBuf],
+) -> Result<Vec<String>, Vec<String>> {
     let p = pipeline::read(file)?;
     let commands = commands(&p);
     let unreadable: Vec<String> = commands
@@ -82,10 +92,13 @@ fn check_pipeline(file: &Path, folder: &Path) -> Result<Vec<String>, Vec<String>
         ));
     }
     for e in list(&p, "on").iter().filter(|e| has(e, "hook")) {
-        out.push(starts(folder, text(e, "hook"), e, false));
+        out.push(starts(project, text(e, "hook"), e, false));
     }
     // A mistake in the timers is told when they are checked themselves.
-    for t in timers::read(folder).unwrap_or_default() {
+    let timers = project
+        .iter()
+        .flat_map(|f| timers::read(f).unwrap_or_default());
+    for t in timers {
         if pipeline::hears(&p, &name, text(&t, "hook")) {
             out.push(format!("Started by a timer: {}", timers::words(&t)));
         }
@@ -93,27 +106,31 @@ fn check_pipeline(file: &Path, folder: &Path) -> Result<Vec<String>, Vec<String>
     Ok(out)
 }
 
-/// What a hook does in this folder, for people. `from` is what pulls it, with its `with`.
-fn starts(folder: &Path, hook: &str, from: &Value, is_timer: bool) -> String {
-    let all = folders::files(folder).into_iter();
-    let listeners: Vec<Value> = all
-        .filter_map(|f| pipeline::read(&f).ok())
-        .filter(|p| pipeline::hears(p, text(p, "name"), hook))
-        .collect();
-    let names: Vec<&str> = listeners.iter().map(|p| text(p, "name")).collect();
+/// What a hook does in this project, for people. `from` is what pulls it, with its `with`.
+fn starts(project: &[PathBuf], hook: &str, from: &Value, is_timer: bool) -> String {
+    let listeners = folders::listeners_in(project, hook);
+    let names: Vec<String> = listeners.iter().map(|f| pipeline::name(f)).collect();
     let mut out = match names.is_empty() {
         true => format!("The hook {hook} starts: nothing yet"),
         false => format!("The hook {hook} starts: {}", names.join(", ")),
     };
     let given = pairs(from, "with");
-    for p in &listeners {
-        if is_timer && has(p, "input") {
+    for (file, name) in listeners.iter().zip(&names) {
+        let p = match pipeline::read(file) {
+            Ok(p) => p,
+            Err(bad) => {
+                let why = &bad[0];
+                out += &format!("\nNote: {name} will not start, as its file has a mistake: {why}");
+                continue;
+            }
+        };
+        if is_timer && has(&p, "input") {
             continue; // a timer starts it without a text too
         }
-        let mut missing: Vec<&str> = pipeline::inputs(p).iter().map(|(name, _)| *name).collect();
+        let mut missing: Vec<&str> = pipeline::inputs(&p).iter().map(|(name, _)| *name).collect();
         missing.retain(|n| !given.iter().any(|(k, _)| k == n));
         if !missing.is_empty() {
-            let (name, missing) = (text(p, "name"), missing.join(", "));
+            let missing = missing.join(", ");
             out += &format!("\nNote: {name} will not start, as this hook does not give {missing}");
         }
     }

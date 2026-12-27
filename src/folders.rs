@@ -119,16 +119,41 @@ pub fn files(folder: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The repo of the pipelines in this folder without links, when it is known and there.
+fn real_repo(folder: &Path) -> Option<PathBuf> {
+    let (_, repo) = project(folder)?;
+    Path::new(&repo?).canonicalize().ok()
+}
+
+/// The known folders of the project with this repo, which has no links in its path.
+fn of_repo(repo: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut all: Vec<PathBuf> = known()?.into_iter().map(PathBuf::from).collect();
+    all.retain(|folder| real_repo(folder).as_deref() == Some(repo));
+    Ok(all)
+}
+
+/// All folders of the project that this one belongs to, also when it is not known yet. Without a repo it is alone.
+pub fn of_project(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut all = match real_repo(folder) {
+        Some(repo) => of_repo(&repo)?,
+        None => vec![],
+    };
+    if !all.iter().any(|f| f == folder) {
+        all.push(folder.into());
+    }
+    Ok(all)
+}
+
 /// The files of the project with this repo that a hook starts, also those with a mistake.
 pub fn listeners(repo: &Path, hook: &str) -> Result<Vec<PathBuf>, String> {
     let repo = (repo.canonicalize()).map_err(|e| format!("{}: {e}", repo.display()))?;
+    Ok(listeners_in(&of_repo(&repo)?, hook))
+}
+
+/// The same for the folders of a project.
+pub fn listeners_in(folders: &[PathBuf], hook: &str) -> Vec<PathBuf> {
     let mut out = vec![];
-    for folder in known()? {
-        let folder = Path::new(&folder);
-        let of = project(folder).and_then(|(_, repo)| Path::new(&repo?).canonicalize().ok());
-        if of.as_ref() != Some(&repo) {
-            continue;
-        }
+    for folder in folders {
         let mut files = files(folder);
         files.retain(|f| {
             let p = json::read(f).unwrap_or_default();
@@ -136,7 +161,7 @@ pub fn listeners(repo: &Path, hook: &str) -> Result<Vec<PathBuf>, String> {
         });
         out.extend(files);
     }
-    Ok(out)
+    out
 }
 
 /// The folder of the user for a folder in a git project. From the copy of a job, too, it is the user's own.
