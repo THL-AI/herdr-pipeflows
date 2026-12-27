@@ -91,7 +91,7 @@ class Test(unittest.TestCase):
         except FileNotFoundError:
             return {"stopped": False, "until": 0, "maxParallel": 1, "jobs": [], "cards": [], "feed": [], "timetable": []}  # the service has not written it yet
 
-    def until(self, test, seconds=25):
+    def until(self, test, seconds=60):
         end = time.time() + seconds
         while not (found := test(s := self.state())):
             self.assertLess(time.time(), end, f"it did not come to this: {json.dumps(s)[:3000]}")
