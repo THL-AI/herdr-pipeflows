@@ -36,6 +36,8 @@ pub enum By {
 }
 
 /// The steps are those of the file when the job was started, so a change of the file does not touch it.
+/// A new field needs `#[serde(default)]`, here and in `Refusal`, `Run` and `Tab`: the files of the versions before do not have
+/// it, and a job whose file cannot be read is lost to the user.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
@@ -721,6 +723,7 @@ fn new_id(pipeline: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json;
 
     #[test]
     fn a_long_text_keeps_its_ends() {
@@ -728,24 +731,26 @@ mod tests {
         assert_eq!(clip("äbcdü", 4), "äb\n\n[...]\n\ndü");
     }
 
-    #[test]
-    fn an_older_file_of_a_job_can_be_read() {
-        let folder = std::env::temp_dir().join(format!("pipeflows-job-{}", std::process::id()));
-        std::fs::create_dir_all(folder.join(".git")).unwrap();
-        std::fs::create_dir_all(folder.join(".pipeflows")).unwrap();
-        let file = folder.join(".pipeflows/p.json");
-        let step = json!({"id": "a", "title": "A", "kind": "check", "needs": ["input"], "gives": "b", "run": "true"});
-        let p = json!({"name": "p", "about": "x", "input": "x", "steps": [step]});
-        std::fs::write(&file, p.to_string()).unwrap();
-        let o = Start {
-            file: file.to_str().unwrap(),
-            text: "it",
-            ..Start::default()
-        };
-        let job = make(&o);
-        std::fs::remove_dir_all(&folder).unwrap();
+    /// As version 0.1.0 has written it, only with a refusal beside the card. Never change it: jobs like this wait on the disk
+    /// while the engine is updated.
+    const WRITTEN: &str = include_str!("../tests/job-0.1.0.json");
 
-        let mut old = json!(job.unwrap());
+    #[test]
+    fn the_file_of_a_job_that_version_0_1_0_wrote_can_be_read() {
+        let job = from_file(json::parse(WRITTEN).unwrap()).unwrap();
+        assert_eq!(job.runs.len(), 4);
+        assert_eq!(job.runs[1].summary, "Test: passed");
+        assert_eq!(
+            (&*job.tabs["build"].address, job.tabs["build"].told),
+            ("t1", 8)
+        );
+        assert_eq!(job.card.unwrap()["ask"], "Is it right?");
+        assert_eq!(job.refused.unwrap().short, "You cancelled it");
+    }
+
+    #[test]
+    fn a_file_with_the_tabs_of_the_user_in_other_places_can_be_read() {
+        let mut old = json::parse(WRITTEN).unwrap();
         old.as_object_mut().unwrap().remove("user_tabs");
         let tab = |address: &str| json!({"address": address, "pid": 0, "session": "", "told": 0});
         old["tabs"] = json!({"a": tab("t1"), "+log": tab("t2")});

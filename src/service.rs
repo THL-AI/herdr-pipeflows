@@ -14,7 +14,7 @@ use crate::job::{By, Job, Outcome, Run, Status, clip, now};
 use crate::json::{list, text, texts};
 use crate::settings::Settings;
 use crate::timers::Switch;
-use crate::{clear, copy, folders, herdr, json, prices, settings, state, tab, timers};
+use crate::{clear, copy, folders, herdr, json, pipeline, prices, settings, state, tab, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -172,7 +172,7 @@ impl Service {
         let control: Control = serde_json::from_value(control)
             .map_err(|e| format!("{}: {e}", control_file().display()))?;
         let switches = timers::switches()?;
-        let mut jobs = state::jobs();
+        let (mut jobs, unread) = state::jobs_and_unread();
         state::retain_shown(&mut jobs);
         let saved = jobs.clone();
         let mut at_work = vec![];
@@ -216,6 +216,15 @@ impl Service {
             sender,
             messages,
         };
+        for (file, why) in unread {
+            // Its project and title may be readable all the same.
+            let job = json::read(&file).unwrap_or_default();
+            let (id, file) = (pipeline::name(&file), file.display());
+            let what =
+                format!("The job {id} is left out, as its file cannot be read: {file}: {why}");
+            let (title, project) = (text(&job, "title"), text(&job, "project"));
+            service.add_event(Some(&id), title, project, &what, "you");
+        }
         for id in at_work {
             let job = service.jobs[&id].clone();
             service.run(&job);
@@ -231,7 +240,7 @@ impl Service {
     fn tick(&mut self, wait: Duration, starts: bool) -> Result<(), String> {
         let message = self.messages.recv_timeout(wait);
         // An agent may hand in and be gone in the same moment. So its result, which is here by now, comes before that news.
-        let taken = self.inbox();
+        let (taken, unread) = self.inbox();
         if let Ok(message) = message {
             self.hear(message);
         }
@@ -274,6 +283,11 @@ impl Service {
         for file in taken {
             fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         }
+        for (file, kept) in unread {
+            fs::create_dir_all(folders::unread())
+                .and_then(|()| fs::rename(&file, &kept))
+                .map_err(|e| format!("cannot move {}: {e}", file.display()))?;
+        }
         Ok(())
     }
 
@@ -286,17 +300,42 @@ impl Service {
         })
     }
 
-    /// Does what the commands say, the oldest first, and returns the files that are done with.
-    fn inbox(&mut self) -> Vec<PathBuf> {
-        let mut files = folders::files(&folders::home().join("inbox"));
-        files.retain(|file| {
-            let done = json::read(file).and_then(|c| self.obey(&c));
-            done.unwrap_or_else(|why| {
-                eprintln!("{}: {why}", file.display());
-                true
-            })
-        });
-        files
+    /// Does what the commands say, the oldest first. Returns the files that are done with, and those to keep, each with its new path.
+    fn inbox(&mut self) -> (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>) {
+        let (mut taken, mut unread) = (vec![], vec![]);
+        for file in folders::files(&folders::home().join("inbox")) {
+            let command = json::read(&file);
+            match command.clone().and_then(|c| self.obey(&c)) {
+                Ok(true) => taken.push(file),
+                Ok(false) => {}
+                // One that is no JSON may be a start too.
+                Err(why) if command.as_ref().map_or(true, |c| c["cmd"] == "start") => {
+                    let kept = folders::unread().join(file.file_name().unwrap_or_default());
+                    self.tell_unread_start(&command.unwrap_or_default()["job"], &kept, &why);
+                    unread.push((file, kept));
+                }
+                Err(why) => {
+                    eprintln!("{}: {why}", file.display());
+                    taken.push(file);
+                }
+            }
+        }
+        (taken, unread)
+    }
+
+    /// `job` is what can be read of it, if anything.
+    fn tell_unread_start(&mut self, job: &Value, kept: &Path, why: &str) {
+        let [id, title, project] = ["id", "title", "project"].map(|k| text(job, k));
+        let what = if id.is_empty() {
+            "A command".into()
+        } else {
+            format!("The start of {id}")
+        };
+        let kept = kept.display();
+        let what = format!("{what} cannot be read and is not done. It is kept in {kept}: {why}");
+        eprintln!("{what}");
+        let id = Some(id).filter(|id| !id.is_empty());
+        self.add_event(id, title, project, &what, "you");
     }
 
     /// False: it is too early for this command, and it stays in the inbox.
