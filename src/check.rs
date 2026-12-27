@@ -7,7 +7,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
 pub fn check(file: &Path) -> Result<String, String> {
     let file = folders::whole(file)?;
@@ -137,9 +136,9 @@ fn commands(p: &Value) -> Vec<(String, &str)> {
     out
 }
 
-/// Why bash cannot even read a command. It runs nothing.
+/// Why the bash that jobs run with cannot even read a command. It runs nothing.
 fn unreadable(command: &str) -> Option<String> {
-    match Command::new("bash")
+    match command::program("bash")
         .args(["-n", "-c", "--", command])
         .output()
     {
