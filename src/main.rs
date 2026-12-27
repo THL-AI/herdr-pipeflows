@@ -10,6 +10,7 @@ mod job;
 mod json;
 mod numbers;
 mod pipeline;
+mod prices;
 mod prompt;
 mod rehearse;
 mod service;
@@ -35,7 +36,7 @@ pipeflows continue             lets it go on
 pipeflows parallel N           how many jobs work at once, 1 to 9
 pipeflows log JOB              shows what its last command prints, in a tab of Herdr
 pipeflows numbers --file FILE [--last N] [--job JOB] --json
-                               what a pipeline takes, as JSON: the average of its last finished jobs, or one job; prices not yet
+                               what a pipeline takes, as JSON: the average of its last finished jobs, or one job
 pipeflows check FILE           what is wrong in a pipeline file or a timers.json; draws it and remembers its project
 pipeflows rehearse ...         tries the commands of a pipeline on a copy of the project; alone it says how
 pipeflows list                 every pipeline of every known project, as JSON
