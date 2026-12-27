@@ -566,6 +566,24 @@ fn a_fetch_that_is_locked_out_is_tried_again() {
 }
 
 #[test]
+fn a_copy_is_made_while_git_removes_the_last_other_one() {
+    let d = folder("last-copy");
+    make_repo(&d);
+    // For git this is as if the folder went away right after it had looked.
+    in_shop(&d, "ln -s nowhere .git/worktrees");
+    let id = start(&d, &["true"], &["x"]);
+    let _service = serve(&d);
+    until("git says so", || {
+        let log = d.join(format!("home/logs/{id}/001-s0.log"));
+        let text = fs::read_to_string(log).ok()?;
+        text.contains("No such file or directory").then_some(())
+    });
+    fs::remove_file(d.join("shop/.git/worktrees")).unwrap();
+    let j = job(&d, &id, "done");
+    assert_eq!(j["results"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn what_setup_brings_and_refuses() {
     let d = folder("setup");
     make_repo(&d);
