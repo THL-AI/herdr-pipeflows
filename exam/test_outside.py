@@ -356,6 +356,12 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertIn("already answered", self.run_("answer", id, old["id"], "reply", "late", code=1))
 
+    def test_an_answer_is_only_for_the_step_that_asked(self):
+        id = self.begin(ONLY, REVIEW, answers=[{"outcome": "ask", "summary": "Red or blue?"}, {}, {}])
+        self.pick(id, "reply", "red, please", kind="question")
+        self.job(id, "done")
+        self.assertEqual(["red, please" in c["prompt"] for c in self.calls()], [False, True, False])
+
     def test_an_agent_that_forgets_the_result(self):
         self.settings(quietSeconds=2)
         id = self.begin(ONLY, answers=[{"forget": 1}, {"forget": 1}])
@@ -387,6 +393,11 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         a, b, c = self.calls()
         self.assertEqual((a["same"], b["same"], c["same"], {x["session"] for x in (a, b, c)}), (False, True, True, {a["session"]}), "it goes on in its own conversation")
+
+    def test_the_crashes_of_two_steps_do_not_add_up(self):
+        id = self.begin(ONLY, REVIEW, answers=[{"crash": 1}, {}, {"crash": 1}, {}])
+        j = self.job(id, "done", "waiting")
+        self.assertEqual((j["status"], [r["outcome"] for r in j["results"]]), ("done", ["error", "done", "error", "done"]), "no card")
 
     def test_a_command_that_takes_too_long(self):
         self.settings(stepMinutes=0.02)
