@@ -5,7 +5,7 @@ use crate::command::as_text;
 use crate::herdr::{self, Trouble};
 use crate::job::{Job, now};
 use crate::json::{self, list, pairs, text};
-use crate::{agent, folders, pipeline, state};
+use crate::{agent, folders, pipeline, state, timers};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -81,6 +81,46 @@ pub fn hook(o: &Hook) -> Result<String, String> {
 pub fn to_all(command: &Value) -> Result<String, String> {
     only_the_user()?;
     send(command)?;
+    Ok(String::new())
+}
+
+/// `pipeflows timer`.
+pub fn timer(id: &str, on: bool) -> Result<String, String> {
+    only_the_user()?;
+    let timer = timers::find(id)?;
+    send(&json!({"cmd": "timer", "key": timer["key"], "on": on}))?;
+    Ok(String::new())
+}
+
+/// `pipeflows timer-save`. `instead`: the id of the timer whose place it takes.
+pub fn timer_save(
+    file: &Path,
+    instead: Option<&str>,
+    on: bool,
+    timer: &str,
+) -> Result<String, String> {
+    only_the_user()?;
+    let file = folders::whole(file)?;
+    folders::repo_of(&file)?; // without one, its hook could not be pulled
+    let timer = json::parse(timer).map_err(|why| format!("The timer is no JSON: {why}"))?;
+    let old = instead.map(timers::find).transpose()?;
+    let old = old.as_ref().map(|t| text(t, "key"));
+    let folder = file.parent().unwrap_or(&file);
+    let key = timers::change(folder, old, Some(&timer))?;
+    folders::remember(folder)?;
+    send(&json!({"cmd": "timer", "key": key, "instead": old, "on": on}))?;
+    Ok(String::new())
+}
+
+/// `pipeflows timer-delete`.
+pub fn timer_delete(id: &str) -> Result<String, String> {
+    only_the_user()?;
+    let timer = timers::find(id)?;
+    let key = text(&timer, "key");
+    let file = key.rsplit_once('#').map_or(key, |(file, _)| file);
+    let folder = Path::new(file).parent().unwrap_or(Path::new(file));
+    timers::change(folder, Some(key), None)?;
+    send(&json!({"cmd": "timer", "instead": key}))?;
     Ok(String::new())
 }
 

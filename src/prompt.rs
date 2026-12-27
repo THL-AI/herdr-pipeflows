@@ -1,7 +1,7 @@
 //! What an agent is told: its step, what it needs for it, and how to hand in the result.
 
 use crate::folders;
-use crate::job::Job;
+use crate::job::{By, Job};
 use crate::json::{pairs, text, texts};
 
 const COMMON: &str = "\
@@ -129,8 +129,10 @@ pub fn work(job: &Job, knows_work: bool, knows_about: bool) -> String {
             step["do"].as_str().unwrap_or(CHOOSE)
         ),
     ];
-    if job.by_hook {
-        parts.push("This job was started by a hook. What it started with came from another pipeline or a program, not typed by the user.".into());
+    match job.by {
+        By::User => {}
+        By::Hook => parts.push("This job was started by a hook. What it started with came from another pipeline or a program, not typed by the user.".into()),
+        By::Timer => parts.push("This job was started by a timer, not by the user.".into()),
     }
     if let Some(skill) = step["skill"].as_str() {
         parts.push(format!("Use the skill `{skill}` for it."));

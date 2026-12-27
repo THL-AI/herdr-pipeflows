@@ -40,6 +40,7 @@ pub fn view(
     feed: &[Value],
     settings: &Settings,
     control: &Control,
+    timetable: &[Value],
 ) -> Value {
     let mut newest: Vec<&Job> = jobs.values().collect();
     newest.sort_by(|a, b| b.created.total_cmp(&a.created));
@@ -52,7 +53,7 @@ pub fn view(
     let cards: Vec<Value> = waiting.into_iter().filter_map(card).collect();
     json!({
         "interface": 1, "stopped": control.stopped, "until": control.until, "maxParallel": settings.max_parallel,
-        "jobs": rows, "cards": cards, "feed": &feed[..feed.len().min(60)], "timetable": [],
+        "jobs": rows, "cards": cards, "feed": &feed[..feed.len().min(60)], "timetable": timetable,
     })
 }
 

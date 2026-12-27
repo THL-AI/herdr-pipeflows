@@ -4,9 +4,10 @@ use crate::agent::{Agent, Need, News};
 use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
-use crate::job::{Job, Outcome, Refusal, Run, Status, Tab, clip, now};
+use crate::job::{By, Job, Outcome, Refusal, Run, Status, Tab, clip, now};
 use crate::json::{has, list, text, texts};
-use crate::{card, copy, folders, herdr, job, json, pipeline, prices, state};
+use crate::timers::Switch;
+use crate::{card, copy, folders, herdr, job, json, pipeline, prices, state, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -80,6 +81,11 @@ struct Service {
     /// The jobs whose `ended` commands are given to `beside`.
     leaving: HashSet<String>,
     control: Control,
+    /// All timers of all known projects, as their files say now.
+    timetable: Vec<Value>,
+    /// Those that were turned on or off here, by key, and the same as it is on the disk.
+    switches: BTreeMap<String, Switch>,
+    saved_switches: BTreeMap<String, Switch>,
     feed: Vec<Value>,
     /// What stands in `state.json` but its time, and when it was written.
     shown: (Value, f64),
@@ -195,6 +201,7 @@ impl Service {
         let control = json::read_or(&control_file(), json!({}))?;
         let control: Control = serde_json::from_value(control)
             .map_err(|e| format!("{}: {e}", control_file().display()))?;
+        let switches = timers::switches()?;
         let mut jobs = state::jobs();
         state::retain_shown(&mut jobs);
         let saved = jobs.clone();
@@ -225,6 +232,9 @@ impl Service {
             beside: Beside::new(),
             leaving: HashSet::new(),
             control,
+            timetable: vec![],
+            saved_switches: switches.clone(),
+            switches,
             feed: feed.as_array().cloned().unwrap_or_default(),
             shown: (Value::Null, 0.0),
             sender,
@@ -264,14 +274,18 @@ impl Service {
         }
         self.end_cancelled();
         self.calls();
+        // Without the list of the projects there are none. `pipeflows timers` says what is wrong with it.
+        self.timetable = timers::all().unwrap_or_default();
         let starts_work = starts && !self.control.stopped && now() >= self.control.until;
         if starts_work {
+            self.pull_timers();
             self.admit();
         }
         self.ask();
         if starts_work {
             self.launch()?;
         }
+        self.forget();
         self.save()?;
         if starts {
             self.leave();
@@ -308,9 +322,13 @@ impl Service {
             "hook" => {
                 let with = serde_json::from_value(command["with"].clone());
                 let with = with.map_err(|e| e.to_string())?;
-                let by = self.jobs.get(text(command, "job")).cloned();
+                let by = self.jobs.get_mut(text(command, "job"));
+                let by = by.map(|job| {
+                    job.has_pulled = true;
+                    job.clone()
+                });
                 let [hook, repo, title] = ["hook", "repo", "title"].map(|k| text(command, k));
-                self.pull(hook, repo, &with, title, by.as_ref());
+                self.pull(hook, repo, &with, title, By::Hook, by.as_ref());
                 return Ok(true);
             }
             "stop" => {
@@ -326,6 +344,10 @@ impl Service {
             }
             "parallel" => {
                 self.parallel(command["n"].as_u64().ok_or("it needs a number")?)?;
+                return Ok(true);
+            }
+            "timer" => {
+                self.turn(command)?;
                 return Ok(true);
             }
             _ => {}
@@ -398,17 +420,94 @@ impl Service {
         self.jobs.insert(job.id.clone(), job);
     }
 
-    /// Starts each pipeline of a project that listens to a hook. The job that has pulled it, if one has, waits for none of them.
+    /// Turns a timer on or off. `instead`: the one that the user has changed into it, or has deleted when there is no `key`.
+    fn turn(&mut self, command: &Value) -> Result<(), String> {
+        let (key, instead) = (text(command, "key"), text(command, "instead"));
+        let is_other = !instead.is_empty() && instead != key;
+        let before = if is_other {
+            self.switches.remove(instead)
+        } else {
+            self.switches.get(key).cloned()
+        };
+        let (on, was_on) = (command["on"] == true, before.as_ref().is_some_and(|b| b.on));
+        if key.is_empty() || !is_other && on == was_on {
+            return Ok(());
+        }
+        let timer = timers::find(key)?;
+        // A changed one waits for its next time. One that was off begins at once if it has `every`.
+        let since = if on && !was_on {
+            timers::begin(&timer, now())
+        } else {
+            now()
+        };
+        let last = before.filter(|_| !is_other).and_then(|b| b.last);
+        self.switches.insert(key.into(), Switch { on, last, since });
+        if on != was_on {
+            let title = format!("timer {}", text(&timer, "hook"));
+            let (word, when) = (if on { "on" } else { "off" }, text(&timer, "when"));
+            let what = format!("You turned the timer {word}: {when}");
+            self.add_event(None, &title, text(&timer, "project"), &what, "you");
+        }
+        Ok(())
+    }
+
+    /// Pulls the hooks of the timers that are due. However many times one has missed, that is one pull.
+    fn pull_timers(&mut self) {
+        let open = timers::open_projects();
+        for timer in self.timetable.clone() {
+            let Some(switch) = self.switches.get_mut(text(&timer, "key")) else {
+                continue;
+            };
+            let next = timers::next(&timer, switch, now());
+            let repo = text(&timer, "repo");
+            if next.is_none_or(|next| now() < next) || !timers::is_open(repo, open.as_deref()) {
+                continue;
+            }
+            (switch.last, switch.since) = (Some(now()), now());
+            let with = json::pairs(&timer, "with").into_iter();
+            let with = with.map(|(name, v)| (name.into(), v.as_str().unwrap_or("").into()));
+            let with = with.collect();
+            self.pull(text(&timer, "hook"), repo, &with, "", By::Timer, None);
+        }
+    }
+
+    /// A look of a timer that found nothing leaves no job and no line in the feed. Otherwise one that looks every few minutes
+    /// would push out all else.
+    fn forget(&mut self) {
+        // When something of its copy is left, the user has to know of it.
+        let is_gone = |id: &str| !folders::work(id).exists() && !folders::old(id).exists();
+        let jobs = self.jobs.values();
+        let jobs = jobs.filter(|j| j.found_nothing() && is_gone(&j.id));
+        let ids: Vec<String> = jobs.map(|j| j.id.clone()).collect();
+        for id in ids {
+            self.jobs.remove(&id);
+            self.feed.retain(|e| e["job"] != *id);
+            let logs = folders::home().join("logs").join(&id);
+            for gone in [
+                fs::remove_dir_all(&logs),
+                fs::remove_file(folders::job_file(&id)),
+            ] {
+                if let Err(e) = gone {
+                    eprintln!("something of {id} stays: {e}");
+                }
+            }
+        }
+    }
+
+    /// Starts each pipeline of a project that listens to a hook. `job` has pulled it, if one has, and waits for none of them.
     fn pull(
         &mut self,
         hook: &str,
         repo: &str,
         with: &BTreeMap<String, String>,
         title: &str,
-        by: Option<&Job>,
+        by: By,
+        job: Option<&Job>,
     ) {
-        let mut say = |text: &str, level: &str| match by {
+        let mut say = |text: &str, level: &str| match job {
             Some(job) => self.tell(job, text, level),
+            // The job says it itself, and is forgotten with that when it finds nothing.
+            None if by == By::Timer && level == "plain" => {}
             None => {
                 let project = Path::new(repo).file_name().unwrap_or_default();
                 let project = project.to_string_lossy();
@@ -420,7 +519,8 @@ impl Service {
             Err(why) => return say(&format!("The hook {hook} started nothing: {why}"), "back"),
         };
         if files.is_empty() {
-            say(&format!("The hook {hook}: nothing listens to it"), "plain");
+            let level = if by == By::Timer { "back" } else { "plain" };
+            say(&format!("The hook {hook}: nothing listens to it"), level);
         }
         let mut jobs = vec![];
         for file in files {
@@ -429,7 +529,7 @@ impl Service {
                 file: &file.to_string_lossy(),
                 set: with.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
                 title,
-                by_hook: true,
+                by,
                 ..job::Start::default()
             };
             match job::make(&start) {
@@ -455,10 +555,10 @@ impl Service {
         }
         let title = |job: &Job| text(&job.steps[job.at], "title").to_string();
         let Some(caller) = job.caller(&self.jobs).cloned() else {
-            let who = if job.by_hook {
-                "A hook started"
-            } else {
-                "Started"
+            let who = match job.by {
+                By::User => "Started",
+                By::Hook => "A hook started",
+                By::Timer => "The timer started",
             };
             let text = format!("{who} {} from {}", job.pipeline, title(job));
             return self.tell(job, &text, "plain");
@@ -566,7 +666,14 @@ impl Service {
                     let with = with
                         .map(|(name, from)| (name.into(), value(from)))
                         .collect();
-                    self.pull(text(entry, "hook"), &job.repo, &with, "", Some(&job));
+                    self.pull(
+                        text(entry, "hook"),
+                        &job.repo,
+                        &with,
+                        "",
+                        By::Hook,
+                        Some(&job),
+                    );
                 } else if when != "ended" {
                     self.beside.add(&job.id, command_of(&job, entry, what));
                 } // `leave` runs those, when the disk knows that the job is over
@@ -1272,12 +1379,21 @@ impl Service {
         }
         state::retain_shown(&mut self.jobs);
         self.saved.retain(|id, _| self.jobs.contains_key(id));
+        if self.switches != self.saved_switches {
+            timers::keep(&self.switches)?;
+            self.saved_switches = self.switches.clone();
+        }
+        let timetable = self.timetable.iter();
+        let timetable: Vec<Value> = timetable
+            .map(|t| timers::row(t, self.switches.get(text(t, "key")), now()))
+            .collect();
         let view = state::view(
             &self.jobs,
             &self.running,
             &self.feed,
             &self.settings,
             &self.control,
+            &timetable,
         );
         let is_same = view == self.shown.0;
         if is_same && (0.0..20.0).contains(&(now() - self.shown.1)) {
