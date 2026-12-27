@@ -85,6 +85,44 @@ fn commands_are_read_by_bash_and_looked_at_for_a_mac() {
 }
 
 #[test]
+fn an_agent_is_looked_for_where_commands_find_it() {
+    let d = folder("installed");
+    let mut p: Value = serde_json::from_str(&pipeline("p", command("true"))).unwrap();
+    p["steps"][0] = json!({"id": "a", "title": "A", "kind": "agent", "agent": "myagent", "needs": ["input"], "gives": "x", "do": "x"});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let is_missing = || {
+        let done = Command::new(env!("CARGO_BIN_EXE_pipeflows"))
+            .args(["check", "shop/.pipeflows/p.json"])
+            .current_dir(&d)
+            .env("HOME", d.join("me"))
+            .env("PIPEFLOWS_HOME", d.join("home"))
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .output()
+            .unwrap();
+        assert!(done.status.success());
+        String::from_utf8_lossy(&done.stdout).contains("myagent is not installed")
+    };
+    let install = |folder: &str| {
+        fs::create_dir_all(d.join(folder)).unwrap();
+        let file = d.join(folder).join("myagent");
+        fs::write(&file, "").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    };
+    assert!(is_missing());
+    let file = install("me/.bun/bin");
+    assert!(!is_missing());
+    fs::remove_file(file).unwrap();
+
+    // What the service has kept of the login shell of the user.
+    install("only the shell/bin");
+    assert!(is_missing());
+    let path = format!("/bin:{}", d.join("only the shell/bin").display());
+    fs::write(d.join("home/path.json"), json!(path).to_string()).unwrap();
+    assert!(!is_missing());
+}
+
+#[test]
 fn a_timer_says_its_hours() {
     let d = folder("hours");
     let check = |timer: Value| {
