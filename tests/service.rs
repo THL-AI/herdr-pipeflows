@@ -1228,6 +1228,117 @@ fn work_that_a_called_pipeline_did_is_sent_back_into_it() {
     );
 }
 
+/// A step that an agent does.
+fn by_agent(id: &str, gives: &str, more: Value) -> Value {
+    let mut step = step(id, more);
+    step.as_object_mut().unwrap().remove("run");
+    step["kind"] = json!("agent");
+    step["do"] = json!("work");
+    step["gives"] = json!(gives);
+    step
+}
+
+fn ask_about_draft() -> Value {
+    json!({"id": "ok", "title": "ok", "kind": "human", "needs": ["draft"], "gives": "yes", "ask": "Fine?"})
+}
+
+/// What the user reads on the card of the job.
+fn card_text(d: &Path, id: &str) -> String {
+    job(d, id, "waiting");
+    let text = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state: Value = serde_json::from_str(&text).unwrap();
+    let cards = state["cards"].as_array().unwrap();
+    let card = cards.iter().find(|c| c["job"] == id).unwrap();
+    card["brief"].as_str().unwrap().into()
+}
+
+const LAST_TIME: &str = "# What this step gave last time";
+
+#[test]
+fn two_agents_that_give_the_same_name_are_told_apart() {
+    let d = folder("same-name-agents");
+    let _agents = Agents(&d);
+    let answers = json!([
+        {"text": "one", "brief": "first brief"},
+        {"text": "two", "brief": "second brief"},
+        {"outcome": "failed", "text": "bad"},
+        {"text": "three", "brief": "third brief"},
+        {},
+    ]);
+    let _service = serve_agents(&d, answers);
+    let look = json!({"needs": ["draft"], "back": {"to": "polish", "max": 1}});
+    let steps = json!([
+        by_agent("write", "draft", json!({})),
+        by_agent("polish", "draft", json!({"fresh": true})),
+        by_agent("look", "seen", look),
+        ask_about_draft(),
+    ]);
+    let id = start_first(&d, &[("p", steps)]);
+    let card = card_text(&d, &id);
+    assert!(card.contains("**polish**\n\nthird brief"), "{card}");
+    for old in ["**write**", "first brief", "second brief"] {
+        assert!(!card.contains(old), "{old} in {card}");
+    }
+    let calls = told(&d);
+    let prompt = |n: usize| calls[n]["prompt"].as_str().unwrap();
+    assert!(!prompt(1).contains(LAST_TIME), "{}", prompt(1));
+    let own = format!("{LAST_TIME}\n\ntwo");
+    assert!(prompt(3).contains(&own), "{}", prompt(3));
+}
+
+#[test]
+fn a_command_that_gives_the_same_name_takes_the_brief_of_the_agent_away() {
+    let d = folder("same-name-check");
+    let _agents = Agents(&d);
+    let _service = serve_agents(&d, json!([{"text": "one", "brief": "first brief"}]));
+    let format = step("format", json!({"gives": "draft", "run": "echo formatted"}));
+    let steps = json!([
+        by_agent("write", "draft", json!({})),
+        format,
+        ask_about_draft()
+    ]);
+    let id = start_first(&d, &[("p", steps)]);
+    let card = card_text(&d, &id);
+    assert!(card.contains("formatted"), "{card}");
+    assert!(!card.contains("first brief"), "{card}");
+}
+
+/// What it says about its failure is not about the result that stays.
+#[test]
+fn a_failure_leaves_the_brief_of_an_earlier_step_with_the_same_name() {
+    let d = folder("same-name-failure");
+    let _agents = Agents(&d);
+    let answers = json!([
+        {"text": "one", "brief": "first brief"},
+        {"text": "seen"},
+        {"outcome": "failed", "text": "bad", "brief": "it failed"},
+        {"text": "seen"},
+    ]);
+    let _service = serve_agents(&d, answers);
+    // The second time the route leaves `polish` out.
+    let run = "if [ -e sorted.ignored ]; then echo small; else touch sorted.ignored; echo big; fi";
+    let mut sort = step(
+        "sort",
+        json!({"kind": "route", "run": run, "to": {"big": "polish", "small": "ok"}}),
+    );
+    sort.as_object_mut().unwrap().remove("gives");
+    let steps = json!([
+        by_agent("write", "draft", json!({})),
+        by_agent("read", "seen", json!({})),
+        sort,
+        by_agent(
+            "polish",
+            "draft",
+            json!({"next": "ok", "back": {"to": "read", "max": 1}})
+        ),
+        ask_about_draft(),
+    ]);
+    let id = start_first(&d, &[("p", steps)]);
+    let card = card_text(&d, &id);
+    assert!(card.contains("**write**\n\nfirst brief"), "{card}");
+    assert!(!card.contains("it failed"), "{card}");
+}
+
 /// The service is killed between the cancel and its work. The caller goes on, so the agent has to be stopped all the same.
 #[test]
 fn a_cancel_of_a_called_pipeline_outlives_the_service() {

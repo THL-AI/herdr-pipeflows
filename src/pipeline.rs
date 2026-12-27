@@ -121,6 +121,18 @@ pub fn certain(steps: &[Value], i: usize) -> Vec<usize> {
     out
 }
 
+/// Whether a result stays when a job goes back to the step with the index `to`: when no step after that one gave it.
+/// A step that has not run may give the same name as an earlier one, so it counts which step `giver` was, by its id.
+/// Without a known one the names have to tell: it stays when a step up to `to` gives it, or none after.
+pub fn stays(steps: &[Value], to: usize, name: &str, giver: Option<&String>) -> bool {
+    let giver = giver.and_then(|id| steps.iter().position(|s| text(s, "id") == id));
+    let gives = |s: &Value| text(s, "gives") == name;
+    match giver {
+        Some(i) => i <= to,
+        None => steps[..=to].iter().any(gives) || !steps[to + 1..].iter().any(gives),
+    }
+}
+
 /// Whether an agent does this step, and not a command or the user.
 pub fn is_by_agent(step: &Value) -> bool {
     step["kind"] == "agent" || step["kind"] == "route" && !has(step, "run")
