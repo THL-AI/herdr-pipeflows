@@ -426,6 +426,12 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(["THE LED BLINKS" in c["prompt"] for c in self.calls()], [False, False, True, False, False])
 
+    def test_a_long_result_reaches_the_next_step_whole(self):
+        plan = "\n".join(f"line {n} of the plan" for n in range(500))
+        id = self.begin(ONLY, REVIEW, answers=[{"text": plan}, {}])
+        self.job(id, "done")
+        self.assertTrue(plan in self.calls()[1]["prompt"], "a part of the result is missing")  # assertIn would print it all
+
     def test_an_agent_that_forgets_the_result(self):
         self.settings(quietSeconds=2)
         id = self.begin(ONLY, answers=[{"forget": 1}, {"forget": 1}])
