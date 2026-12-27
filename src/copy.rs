@@ -1,6 +1,6 @@
 //! The copy of the project where a job works: a git worktree of its own. The folder of the user is only read.
 
-use crate::command::{Broken, Task, bash, program};
+use crate::command::{Broken, LOOK, Task, bash, program};
 use crate::folders;
 use crate::git::Git;
 use crate::json::{self, fits, texts};
@@ -8,9 +8,9 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 /// Jobs of one project share its repo, and git lets only one fetch or add a worktree at a time. So each repo has a lock.
@@ -87,6 +87,31 @@ fn lock(git: &Git, folder: &Path) -> Result<Arc<Mutex<()>>, Broken> {
     Ok(all.entry(repo).or_default().clone())
 }
 
+/// Waits until no other job makes its copy. That may take many minutes, so the job can be stopped meanwhile.
+fn alone<'a>(lock: &'a Mutex<()>, stop: &AtomicBool) -> Result<MutexGuard<'a, ()>, Broken> {
+    loop {
+        match lock.try_lock() {
+            Ok(alone) => return Ok(alone),
+            Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(TryLockError::WouldBlock) => pause(LOOK, stop)?,
+        }
+    }
+}
+
+/// Sleeps, but no longer than until the job is stopped.
+fn pause(time: Duration, stop: &AtomicBool) -> Result<(), Broken> {
+    let began = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Broken::Stopped);
+        }
+        if began.elapsed() >= time {
+            return Ok(());
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
 /// Deletes what is left of copies that were on their way out when the service was killed. What cannot be deleted stays.
 fn clear_old(git: &Git, id: &str, repo: &Path) -> Result<(), Broken> {
     let old = folders::old(id);
@@ -108,7 +133,7 @@ fn clear_old(git: &Git, id: &str, repo: &Path) -> Result<(), Broken> {
 fn make(task: &Task) -> Result<(), Broken> {
     let git = git_of(task);
     let lock = lock(&git, &task.repo)?;
-    let _alone = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let _alone = alone(&lock, &task.stop)?;
     gone(fs::remove_dir_all(&task.work))?;
     clear_old(&git, &task.root, &task.repo)?; // what stays is told when the job ends
     fs::create_dir_all(folders::home().join("work"))?;
@@ -129,7 +154,7 @@ fn make(task: &Task) -> Result<(), Broken> {
         while let Err(why) = run(&["fetch", "-q", "origin"]) {
             match (why, waits.next()) {
                 (Broken::Error(why), Some(wait)) if why.contains("lock") => {
-                    std::thread::sleep(Duration::from_millis(wait));
+                    pause(Duration::from_millis(wait), &task.stop)?;
                 }
                 (why, _) => return Err(why),
             }
