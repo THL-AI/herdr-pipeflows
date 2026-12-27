@@ -3,7 +3,8 @@
 use crate::command::{last_line, read_ends};
 use crate::job::{self, Job, Status, now};
 use crate::json::{self, list, text};
-use crate::service::{Control, Running, Settings};
+use crate::service::{Control, Running};
+use crate::settings::Settings;
 use crate::{card, draw, folders, pipeline, tab};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
