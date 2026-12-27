@@ -1,2 +1,4 @@
 __pycache__/
 /target/
+# `herdr-app check` writes it beside the panel.
+gpui-kit.d.ts

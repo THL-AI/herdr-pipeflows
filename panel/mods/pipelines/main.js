@@ -6,7 +6,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { theme, props, shared, setShared, openOverlay, closeOverlay, run, exec, home, notify, nextCommand, spaces, panes, knownAgents, layout, window as win } from "herdr";
 import { KINDS, plan, canvas, open as openAt } from "./graph.js";
-import { at, raw, machineOf, sh, dispatcher, dispatcherOn, far, all as others, host, keep, jobsOf, read, list, tick } from "./far.js";
+import { at, raw, machineOf, sh, pipeflows, pipeflowsOn, far, all as others, host, keep, jobsOf, read, list, tick } from "./far.js";
 
 const UI = "pipelines.ui"; // what is picked and unfolded
 // Herdr ends a drawing that takes too long, and each read of a shared value unpacks all of it again. So while one part is drawn,
@@ -14,11 +14,11 @@ const UI = "pipelines.ui"; // what is picked and unfolded
 let frame = null;
 const once = (key, make) => { if (!frame) return make(); if (!frame.has(key)) frame.set(key, make()); return frame.get(key); };
 const stored = (key) => once(`shared ${key}`, () => shared(key));
-const REAL = "pipelines.real"; // what `dispatcher list` found, kept by the switch
-const STATE = "pipelines.state"; // what the dispatcher shows, kept by the switch
+const REAL = "pipelines.real"; // what `pipeflows list` found, kept by the switch
+const STATE = "pipelines.state"; // what the engine shows, kept by the switch
 const PAST = "pipelines.past"; // the finished jobs of the picked project, also old ones
 const REPOS = "pipelines.repos"; // folder -> its repo, or false
-const DATA = () => `${home()}/.local/share/agent-pipelines`; // here; other computers are in far.js
+const DATA = () => `${home()}/.local/share/pipeflows`; // here; other computers are in far.js
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const KIND = { talk: { mark: "◐", word: "Let's talk" }, question: { mark: "?", word: "Question" }, ok: { mark: "●", word: "Your OK" }, stuck: { mark: "↩", word: "Stuck" }, tab: { mark: "◐", word: "In its tab" }, late: { mark: "◷", word: "Take a look" } };
 
@@ -44,7 +44,7 @@ const liveNow = () => {
   const here = new Set(v.jobs.map((j) => j.id));
   return { ...v, jobs: [...v.jobs, ...past.jobs.filter((j) => !here.has(j.id))] };
 };
-// The dispatcher shows what ended in the last day. For a picked project the older ones are read too, again when one more has ended.
+// The engine shows what ended in the last day. For a picked project the older ones are read too, again when one more has ended.
 let asked = null;
 async function older() {
   const { project, limit = PART } = ui();
@@ -52,7 +52,7 @@ async function older() {
   const key = JSON.stringify([project, limit, together().jobs.filter((j) => j.project === project && ended(j)).map((j) => j.id)]);
   if (key === asked || key === pastOf(project)?.key) return;
   asked = key;
-  const r = await dispatcher(["past", project, String(limit)]).catch(() => null), m = machineOf(project);
+  const r = await pipeflows(["past", project, String(limit)]).catch(() => null), m = machineOf(project);
   if (asked === key) asked = null;
   if (r?.stdout && !r.code && ui().project === project && (ui().limit ?? PART) === limit) {
     const got = JSON.parse(r.stdout), past = { key, project, ...got, jobs: jobsOf(m, got.jobs) };
@@ -71,20 +71,20 @@ async function sum(g = ui().graph?.at(-1)) {
   const key = JSON.stringify([what, job ? [job.at, job.status, late] : jobs.filter((j) => j.file === g.file && ended(j)).map((j) => j.id)]);
   if (sums?.key === key || summing === key) return;
   summing = key;
-  const r = await dispatcher(["numbers", "--json", "--file", g.file, ...(g.job ? ["--job", g.job] : [])]).catch(() => null);
+  const r = await pipeflows(["numbers", "--json", "--file", g.file, ...(g.job ? ["--job", g.job] : [])]).catch(() => null);
   if (summing === key) summing = null;
   if (r?.stdout && !r.code) { sums = { ...JSON.parse(r.stdout), key, what }; setShared("pipelines.tick", Date.now()); }
 }
 const money = (x) => x === null ? "" : x < 0.01 ? "<$0.01" : `$${x.toFixed(2)}`;
 const alive = (v) => Date.now() / 1000 - v.time < 60;
-// The panel changes nothing itself: every click is a command to the dispatcher.
+// The panel changes nothing itself: every click is a command to the engine.
 async function tell(...args) {
-  const m = args.map(machineOf).find(Boolean), r = await dispatcher(args).catch((e) => ({ code: 1, stderr: String(e), lost: m }));
+  const m = args.map(machineOf).find(Boolean), r = await pipeflows(args).catch((e) => ({ code: 1, stderr: String(e), lost: m }));
   if (r.lost) notify({ title: `No answer from ${host(m)}`, body: "It is not sure that this arrived. Look at the job before you do it again.", level: "error" });
   else if (r.code) notify({ title: "That did not work", body: (r.stderr || r.stdout || "").trim().slice(-300), level: "error" });
   return !r.code;
 }
-const halt = (what) => Promise.all([null, ...others().filter((x) => x.on).map((x) => x.name)].map((m) => dispatcherOn(m, [what]).catch((e) => ({ code: 1, stderr: String(e) }))
+const halt = (what) => Promise.all([null, ...others().filter((x) => x.on).map((x) => x.name)].map((m) => pipeflowsOn(m, [what]).catch((e) => ({ code: 1, stderr: String(e) }))
   .then((r) => { if (r.code) notify({ title: `That did not work${m ? ` on ${host(m)}` : ""}`, body: (r.stderr || "").trim().slice(-300), level: "error" }); })));
 // How many jobs work at once, on each computer that answers. A click shows at once, and its machine confirms it a moment later.
 const wanted = new Map(); // machine or null -> { n, until }
@@ -97,7 +97,7 @@ async function atOnce(m, n) {
   if (n < 1 || n > 9) return;
   wanted.set(m, { n, until: Date.now() + 15000 });
   tick();
-  const r = await dispatcherOn(m, ["parallel", String(n)]).catch((e) => ({ code: 1, stderr: String(e) }));
+  const r = await pipeflowsOn(m, ["parallel", String(n)]).catch((e) => ({ code: 1, stderr: String(e) }));
   if (!r.code) return;
   wanted.delete(m);
   tick();
@@ -110,7 +110,7 @@ const ago = (at) => {
 const took = (s) => s < 60 ? `${Math.max(5, Math.round(s / 5) * 5)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 const clock = (at) => { const d = new Date(at * 1000); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
 const due = (at) => !at || at * 1000 <= Date.now() ? "now" : at * 1000 - Date.now() < 20 * 3600e3 ? clock(at) : new Date(at * 1000).toDateString().slice(0, 10);
-// The person's spaces, in their order, on this computer and on others that have a dispatcher. Not the spaces of jobs.
+// The person's spaces, in their order, on this computer and on others that have the engine. Not the spaces of jobs.
 const places = () => spaces().filter((s) => (s.machine === null || far(s.machine)?.on) && !s.id.replace(`${s.machine}/`, "").startsWith("pl-"))
   .map((s) => ({ id: s.id, name: s.name, machine: s.machine, folder: s.folder, terminals: panes().filter((p) => p.terminal && s.tabs.some((x) => x.id === p.tab)).map((p) => p.cwd).filter(Boolean) }));
 // The projects that are open: a repo is, while a space shows it. Closed means that nobody wants to work on it.
@@ -134,7 +134,7 @@ const openNow = () => {
 const startable = () => { const open = projects(); return catalog().filter((p) => !p.error && open.some((x) => x.repo === p.repo)); };
 const catalog = () => once("catalog", () => [...(stored(REAL) ?? []), ...others().filter((x) => x.on).flatMap((x) => x.real ?? [])].map((p) => ({ key: p.file, project: p.project, repo: p.repo, name: p.name, error: p.error, timer: p.timer, when: p.when, steps: p.steps ?? [],
   about: p.about, inputs: p.inputs ?? {}, gives: p.gives ?? [], on: p.on ?? [], hook: p.hook, setup: p.setup, single: p.single, graph: p.graph ?? [], agent: p.agent ?? "claude",
-  needs: (p.steps ?? []).map((x) => x.needs.map((n) => p.inputs?.[n] ?? n).join(" and ")) })));
+  needs: (p.graph ?? []).map((x) => x.needs.map((n) => p.inputs?.[n] ?? n).join(" and ")) })));
 // Colors are handed out in the order projects became known, so neighbours never share one.
 const HUES = ["ansi6", "ansi3", "ansi5", "ansi2", "ansi4", "ansi1"];
 const hue = (t, project) => {
@@ -181,7 +181,7 @@ async function show(terminal) {
 const ask = (card) => ["talk", "tab"].includes(card.kind) && card.terminal ? show(card.terminal)
   : openOverlay({ mod: "pipelines", props: { part: "ask", job: card.job, card: card.id }, kind: "dialog", modal: true, width: 820 });
 async function inTab(command, job) {
-  const r = await dispatcher([command, job]).catch((e) => ({ code: 1, stderr: String(e) }));
+  const r = await pipeflows([command, job]).catch((e) => ({ code: 1, stderr: String(e) }));
   if (r.code) { notify({ title: "It did not open", body: (r.stderr || "").trim().slice(-300), level: "error" }); return false; }
   show(machineOf(job) ? `${machineOf(job)}/${r.stdout.trim()}` : r.stdout.trim());
   return true;
@@ -288,7 +288,7 @@ export default class Pipelines extends View {
     const key = this.pipeline;
     this.unseen = null;
     if (key) cx.spawn(async (cx) => {
-      const r = await dispatcher(["unseen", "--file", key]).catch(() => null);
+      const r = await pipeflows(["unseen", "--file", key]).catch(() => null);
       if (this.pipeline !== key || !r || r.code) return;
       this.unseen = JSON.parse(r.stdout);
       cx.notify();
@@ -333,7 +333,7 @@ export default class Pipelines extends View {
   look(cx) {
     cx.spawn(list);
     cx.spawn(async () => {
-      const r = await dispatcherOn(null, ["list"]).catch(() => null);
+      const r = await pipeflowsOn(null, ["list"]).catch(() => null);
       if (!r?.stdout) return;
       const found = JSON.parse(r.stdout);
       if (JSON.stringify(found) !== JSON.stringify(stored(REAL) ?? [])) setShared(REAL, found);
@@ -352,7 +352,7 @@ export default class Pipelines extends View {
         if (known[f] !== repo) fresh[f] = repo;
       }
       if (Object.keys(fresh).length) m ? keep(m, { repos: { ...known, ...fresh } }) : setShared(REPOS, { ...known, ...fresh });
-      // The dispatcher starts nothing by a timer in a project that is closed. With this window closed the last word holds.
+      // The engine starts nothing by a timer in a project that is closed. With this window closed the last word holds.
       const open = JSON.stringify(projects().filter((x) => x.machine === m).map((x) => raw(x.repo)));
       if (!spaces().length || open === this.open[m]) return;
       const w = await sh(m, 'printf %s "$1" > "$data/open.tmp" && mv "$data/open.tmp" "$data/open.json"', [open]).catch(() => null);
@@ -385,15 +385,15 @@ export default class Pipelines extends View {
   top(t, s, v) {
     const n = v.cards.length, w = win()?.buttons, on = alive(v);
     const doing = v.jobs.filter((j) => j.status === "working" && !j.parent);
-    const text = !on ? "The dispatcher is not running" : v.stopped ? "Everything is stopped"
-      : v.lost?.length ? `${v.lost.map((m) => far(m)?.newer ? `${host(m)} has a newer agent-pipelines` : far(m)?.asleep ? `The dispatcher on ${host(m)} is not running` : `No connection to ${host(m)}`).join(", ")}` : v.some?.length ? `Stopped on ${v.some.join(", ")}`
+    const text = !on ? "Pipeflows is not running" : v.stopped ? "Everything is stopped"
+      : v.lost?.length ? `${v.lost.map((m) => far(m)?.newer ? `${host(m)} has a newer Pipeflows` : far(m)?.asleep ? `Pipeflows on ${host(m)} is not running` : `No connection to ${host(m)}`).join(", ")}` : v.some?.length ? `Stopped on ${v.some.join(", ")}`
       : v.until > Date.now() / 1000 ? `The subscription limit is reached, continues at ${clock(v.until)}`
       : doing.length ? `Working: ${doing.map((j) => `${j.title} · ${j.note}`).join(", ")}` : "Nobody is working";
     return h_flex().size_full().px(16).gap(14).items_center().text_size(13)
       .child(div().text_color(n ? t.blocked : t.muted).font_medium().child(n ? `${n} waiting for you` : "Nothing waits for you"))
       .child(div().text_color(t.dim).child("·"))
       .child(div().flex_1().min_w(0).truncate().text_color(!on || v.stopped || v.lost?.length ? t.blocked : t.muted).child(text))
-      .when(!on, (el) => el.child(button(t, "wake", "Start the dispatcher", true, (_e, cx) => cx.spawn(async () => { await dispatcherOn(null, ["wake"]); }))))
+      .when(!on, (el) => el.child(button(t, "wake", "Start Pipeflows", true, (_e, cx) => cx.spawn(async () => { await pipeflowsOn(null, ["wake"]); }))))
       .child(div().when(!startable().length, (el) => el.opacity(0.4)).child(button(t, "start", "+ Start", false, () => { if (startable().length) openStart(top(s)?.file); })))
       .child(button(t, "stop", v.stopped ? "Continue" : "Stop all", v.stopped, (_e, cx) => cx.spawn(async () => { await halt(v.stopped ? "continue" : "stop"); })))
       .when(Boolean(node("sidebar")?.hidden), (el) => el.child(button(t, "back", "Terminals", false, () => view(false))))
@@ -445,8 +445,8 @@ export default class Pipelines extends View {
       // A computer that is gone keeps its place in the list, so nobody wonders where the projects went.
       .children((v.lost ?? []).map((m) => v_flex().id(`lost-${m}`).px(10).pt(16).gap(3)
         .child(div().truncate().text_size(11).text_color(t.dim).child(`↗ ${host(m)}`))
-        .child(div().text_size(12).text_color(t.blocked).child(far(m)?.newer ? "It has a newer agent-pipelines" : far(m)?.asleep ? "Its dispatcher is not running" : "No connection"))
-        .child(far(m)?.asleep ? button(t, `wake-${m}`, "Start it", false, (_e, cx) => cx.spawn(async () => { await dispatcherOn(m, ["wake"]); }))
+        .child(div().text_size(12).text_color(t.blocked).child(far(m)?.newer ? "It has a newer Pipeflows" : far(m)?.asleep ? "Pipeflows is not running there" : "No connection"))
+        .child(far(m)?.asleep ? button(t, `wake-${m}`, "Start it", false, (_e, cx) => cx.spawn(async () => { await pipeflowsOn(m, ["wake"]); }))
           : div().text_size(11).text_color(t.dim).child(`What runs there goes on. It shows here when ${far(m)?.newer ? "this computer is updated too" : "the connection is back"}.`))))
       .when(!open.length, (el) => el.child(div().p(10).text_size(12).text_color(t.dim).child("Open a project (a git folder) as a space, and it shows here.")))))
       .child(v_flex().flex_none().px(20).pt(6).pb(10).gap(4).text_size(11.5).text_color(t.dim).child("Jobs that work at once")

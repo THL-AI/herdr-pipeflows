@@ -1,5 +1,5 @@
 // Draws a pipeline as a graph: where its nodes go, the wires between them, and a canvas to move about in.
-// It knows nothing of the dispatcher: it is given a pipeline, maybe a job of it, and what to do on a click.
+// It knows nothing of the engine: it is given a pipeline, maybe a job of it, and what to do on a click.
 
 import { div, PathBuilder } from "gpui-kit";
 import { h_flex } from "gpui-base";
@@ -60,7 +60,7 @@ export function plan(def, job) {
   (def?.on ?? []).forEach((e, i) => {
     const y = low + 30 + Math.floor(i / 2) * 120, x = (i % 2) * 3 * (W + GAP);
     const a = { id: `(on-${i})`, kind: "event", title: WHEN[e.when], x, y, w: W, ins: [], outs: [""], data: [], note: "runs beside the work" }; a.h = tall(a);
-    const b = { id: `(do-${i})`, kind: e.hook ? "event" : "check", title: e.title, run: e.hook ? `The hook ${e.hook}` : e.run, x: x + W + GAP, y, w: W, ins: ["", ...(e.needs ?? Object.keys(e.with ?? {}))], outs: [], data: [] }; b.h = tall(b);
+    const b = { id: `(do-${i})`, kind: e.hook ? "event" : "check", title: e.title ?? e.hook, run: e.hook ? `The hook ${e.hook}` : e.run, x: x + W + GAP, y, w: W, ins: ["", ...(e.needs ?? Object.keys(e.with ?? {}))], outs: [], data: [] }; b.h = tall(b);
     nodes.push(a, b); wires.push({ from: right(a, 0), to: left(b, 0), kind: "way" });
   });
   return { nodes, wires, labels, tint, width: Math.max(...nodes.map((n) => n.x + W)), height: Math.max(low, ...nodes.map((n) => n.y + n.h)) };
