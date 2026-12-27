@@ -1028,7 +1028,7 @@ impl Service {
             }
             _ => {
                 // `again` or `reply`: the step runs once more. A word from the user is a new beginning.
-                job.tries.remove(text(&step, "id"));
+                job.rounds.remove(text(&step, "id"));
                 job.errors = 0;
                 job.interrupted = false;
                 job.reply = if note.is_empty() {
@@ -1114,6 +1114,7 @@ impl Service {
         job.brief.clear();
         job.at = at.min(job.steps.len());
         if job.at < job.steps.len() {
+            job.unreached.remove(text(&job.steps[job.at], "id"));
             job.arrive();
         } else {
             self.finish(job, Status::Done);
@@ -1128,25 +1129,29 @@ impl Service {
         let to = text(&step["back"], "to");
         let to = job.steps.iter().position(|s| s["id"] == to);
         let to = to.expect("a valid pipeline goes back to a step of its own");
-        let times = job.tries.get(id).unwrap_or(&0) + 1;
+        // A "no" does not count towards `max`, and all counts begin anew.
+        let mut rounds = 0;
         if by_user {
-            job.tries.clear();
+            job.rounds.clear();
+        } else {
+            rounds = job.rounds.get(id).unwrap_or(&0) + 1;
+            job.rounds.insert(id.into(), rounds);
         }
-        job.tries.insert(id.into(), times);
         if !job.reply.is_empty() {
             why += &format!("\n\nThe user added: {}", job.reply);
         }
         let short: String = short.chars().take(200).collect();
-        let is_too_often = !by_user && times > step["back"]["max"].as_u64().unwrap_or(0);
+        let is_too_often = rounds > step["back"]["max"].as_u64().unwrap_or(0);
         let goes_to = (!is_too_often).then(|| text(&job.steps[to], "id"));
         let back =
             json!({"from": id, "to": goes_to, "why": short, "at": now(), "by_user": by_user});
         job.returns.push(back);
+        let times = job.sent_back()[id];
         job.last_return = Some(
             json!({"from": job.at, "to": to, "times": times, "why": short, "text": clip(&why, 8000)}),
         );
         if is_too_often {
-            let ask = format!("{title} failed {times} times. Try once more?");
+            let ask = format!("{title} failed {rounds} times. Try once more?");
             return self.stuck(job, &ask, &why);
         }
         for s in &job.steps[to..] {
@@ -1160,6 +1165,7 @@ impl Service {
             let text = format!("{title} sent it back to {}", text(&job.steps[to], "title"));
             self.tell(job, &text, "back");
         }
+        job.unreached.insert(id.into());
         self.move_to(job, to);
         job.feedback = why;
     }
