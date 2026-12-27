@@ -421,6 +421,11 @@ class Test(unittest.TestCase):
         self.assertIn("red, please", answered["prompt"])
         self.assertEqual((answered["session"], answered["same"]), (asked["session"], True), "a new agent would not know the question")
 
+    def test_why_it_was_sent_back_is_only_for_the_step_it_goes_back_to(self):
+        id = self.begin(ONLY, {**REVIEW, "fresh": False}, agent("last", ["review-out"]), answers=[{}, {"outcome": "failed", "text": "THE LED BLINKS"}, {}, {}, {}])
+        self.job(id, "done")
+        self.assertEqual(["THE LED BLINKS" in c["prompt"] for c in self.calls()], [False, False, True, False, False])
+
     def test_an_agent_that_forgets_the_result(self):
         self.settings(quietSeconds=2)
         id = self.begin(ONLY, answers=[{"forget": 1}, {"forget": 1}])
