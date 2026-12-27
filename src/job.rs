@@ -86,8 +86,10 @@ pub struct Job {
     pub reply: String,
     /// The last run of its step broke off after the agent had got its work.
     pub interrupted: bool,
-    /// Id of a step -> how often it has sent back.
-    pub tries: BTreeMap<String, u64>,
+    /// Id of a step -> how often it has failed by itself since the last "no" or "try again" of the user.
+    /// Only this is compared with `back.max`. How often it has sent back in all: `sent_back`.
+    #[serde(default)]
+    pub rounds: BTreeMap<String, u64>,
     /// Each time that something was to go back: `from` and `to` (ids of steps), `why`, `at`, and whether that was `by_user`.
     /// `to` is null when it was once too often and the user was asked instead.
     pub returns: Vec<Value>,
@@ -320,7 +322,7 @@ fn new(
         feedback: String::new(),
         reply: String::new(),
         interrupted: false,
-        tries: BTreeMap::new(),
+        rounds: BTreeMap::new(),
         returns: vec![],
         last_return: None,
         refused: None,
@@ -458,6 +460,15 @@ impl Job {
     /// Whether the agent in this tab has got the work of the current run.
     pub fn has_its_work(&self, tab: &Tab) -> bool {
         tab.told == self.ticket
+    }
+
+    /// Id of a step -> how often it has sent back, for whatever reason, with the times when the user was asked instead.
+    pub fn sent_back(&self) -> BTreeMap<&str, u64> {
+        let mut times = BTreeMap::new();
+        for back in &self.returns {
+            *times.entry(text(back, "from")).or_default() += 1;
+        }
+        times
     }
 
     /// Whether an agent has got the work of its step. It may have handed in already.

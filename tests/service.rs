@@ -761,6 +761,55 @@ fn a_failure_goes_up_to_the_first_that_has_a_way() {
     assert_eq!(j["loop"]["why"], "look: failed. it is red");
 }
 
+/// A "no" and a "try again" start the count anew that is compared with `max`. What the state shows goes on.
+#[test]
+fn a_no_in_a_called_pipeline_does_not_count_towards_max() {
+    let d = folder("no-is-no-round");
+    let _service = serve(&d);
+    let mut ask = step("ask", json!({"kind": "human", "ask": "Good?"}));
+    ask.as_object_mut().unwrap().remove("run");
+    let look = step("look", json!({"run": "exit 1"}));
+    let back = json!({"back": {"to": "make", "max": 1}});
+    let id = start_first(
+        &d,
+        &[
+            ("top", json!([step("make", json!({})), call("sub", back)])),
+            ("sub", json!([ask, look])),
+        ],
+    );
+    let mut answered = Value::Null;
+    // Waits for the next card, looks at its job and at the number of times shown, and answers it.
+    let mut pick = |question: &str, times: u64, choice: &str| {
+        let (card, j) = until(question, || {
+            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+            let state: Value = serde_json::from_str(&state).unwrap();
+            let card = state["cards"].get(0)?.clone();
+            let mut jobs = state["jobs"].as_array().unwrap().iter();
+            let j = jobs.find(|j| j["id"] == *id)?.clone();
+            (json!([card["job"], card["id"]]) != answered).then_some((card, j))
+        });
+        assert_eq!(card["ask"], question);
+        if times == 0 {
+            assert_eq!((&j["tries"], &j["loop"]), (&json!({}), &Value::Null));
+        } else {
+            assert_eq!(j["tries"], json!({"sub": times}));
+            assert_eq!(j["loop"]["times"], times);
+        }
+        answered = json!([card["job"], card["id"]]);
+        let of = card["job"].as_str().unwrap();
+        let (code, _, err) = run(&d, &["answer", of, &card["id"].to_string(), choice]);
+        assert_eq!(code, 0, "{err}");
+    };
+    pick("Good?", 0, "no");
+    pick("Good?", 1, "yes");
+    // The first failure went back by itself, the second one asks.
+    pick("Good?", 2, "yes");
+    pick("sub failed 2 times. Try once more?", 3, "again");
+    pick("Good?", 3, "yes");
+    pick("Good?", 4, "yes");
+    pick("sub failed 2 times. Try once more?", 5, "cancel");
+}
+
 /// A case may be called like the way of a failure, and a job may go back to before the step where it was started.
 #[test]
 fn a_case_called_else_and_a_way_back_before_the_start() {

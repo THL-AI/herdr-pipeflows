@@ -136,6 +136,7 @@ fn row(
     if child.is_some() {
         note = format!("{} · {note}", deepest.pipeline);
     }
+    let tries = job.sent_back();
     let is_passed = |i: usize| job.passed.contains_key(text(&job.steps[i], "id"));
     let state = |i: usize| match status {
         _ if job.has_failed(&job.steps[i]) => "failed",
@@ -145,7 +146,7 @@ fn row(
         Status::Working | Status::Calling if i == job.at => "run",
         Status::Cancelled if i == job.at => "cancelled",
         _ if i < job.from => "skipped",
-        _ if job.tries.contains_key(text(&job.steps[i], "id")) => "back",
+        _ if tries.contains_key(text(&job.steps[i], "id")) => "back",
         _ => "",
     };
     let spent = |i: usize| {
@@ -195,7 +196,7 @@ fn row(
         "passed": job.passed,
         "line": line(job),
         "graph": draw::graph(&job.steps),
-        "tries": job.tries, "loop": job.last_return, "plan": job.plan, "files": job.top(jobs).files,
+        "tries": tries, "loop": job.last_return, "plan": job.plan, "files": job.top(jobs).files,
         "parent": job.parent, "child": child.map(|c| &c.id), "children": job.children,
         "space": format!("pl-{}", job.root), "terms": terms,
         "spent": all.map(spent).collect::<Vec<_>>(),
