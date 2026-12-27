@@ -207,3 +207,15 @@ fn the_examples_in_the_skill_are_valid() {
         assert_eq!(code, 0, "{name}: {err}");
     }
 }
+
+#[test]
+fn the_example_in_the_readme_is_valid() {
+    let d = folder("readme");
+    let readme = include_str!("../README.md");
+    let (_, example) = readme.split_once("small-change.json << 'END'\n").unwrap();
+    let (example, _) = example.split_once("\nEND\n").unwrap();
+    fs::write(d.join("shop/.pipeflows/small-change.json"), example).unwrap();
+    let (code, out, err) = run(&d, &["check", "shop/.pipeflows/small-change.json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("not run on a Mac"), "{out}");
+}
