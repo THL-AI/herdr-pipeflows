@@ -961,6 +961,24 @@ fn a_fetch_that_is_locked_out_is_tried_again() {
 }
 
 #[test]
+fn a_copy_is_made_while_git_removes_the_last_other_one() {
+    let d = folder("last-copy");
+    make_repo(&d);
+    // For git this is as if the folder went away right after it had looked.
+    in_shop(&d, "ln -s nowhere .git/worktrees");
+    let id = start(&d, &["true"], &["x"]);
+    let _service = serve(&d);
+    until("git says so", || {
+        let log = d.join(format!("home/logs/{id}/001-s0.log"));
+        let text = fs::read_to_string(log).ok()?;
+        text.contains("No such file or directory").then_some(())
+    });
+    fs::remove_file(d.join("shop/.git/worktrees")).unwrap();
+    let j = job(&d, &id, "done");
+    assert_eq!(j["results"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn what_setup_brings_and_refuses() {
     let d = folder("setup");
     make_repo(&d);
@@ -2832,6 +2850,41 @@ fn a_timer_that_was_changed_stopped_and_deleted() {
     });
     drop(service);
     assert_eq!(pulls(), 2);
+}
+
+#[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "only a Mac is kept awake")]
+fn a_mac_stays_awake_only_while_something_runs() {
+    let d = folder("awake");
+    // It tells the number of its process and its arguments.
+    let fake = "#!/bin/sh\necho $$ \"$@\" >> \"${0%/*}/awake\"\nexec sleep 60\n";
+    fs::write(d.join("caffeinate"), fake).unwrap();
+    in_shop(&d, "chmod +x ../caffeinate");
+    let mut path = std::ffi::OsString::from(&d);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let service = serve_with(&d, &[("PATH", Path::new(&path))]);
+
+    let go = d.join("go");
+    let wait = format!("until [ -e '{}' ]; do sleep 0.05; done", go.display());
+    let ask = json!({"id": "ok", "title": "Ok", "kind": "human", "needs": ["a-out"], "ask": "Fine?", "gives": "yes"});
+    let steps = json!([step("a", json!({"run": wait})), ask]);
+    let id = start_first(&d, &[("p", steps)]);
+
+    let said = until("it is kept awake", || {
+        let said = fs::read_to_string(d.join("awake")).ok()?;
+        said.ends_with('\n').then_some(said)
+    });
+    let (pid, args) = said.trim().split_once(' ').unwrap();
+    assert_eq!(args, format!("-i -w {}", service.0.id()));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(is_alive(pid));
+    fs::write(&go, "").unwrap();
+    job(&d, &id, "waiting");
+    until("a card may wait for a Mac that sleeps", || {
+        (!is_alive(pid)).then_some(())
+    });
+    assert_eq!(fs::read_to_string(d.join("awake")).unwrap(), said, "once");
 }
 
 /// The exam turns notices off, so it does not see them.

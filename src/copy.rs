@@ -147,18 +147,22 @@ fn make(task: &Task) -> Result<(), Broken> {
         let minutes = task.minutes.min(GIT_MINUTES);
         task.must(&format!("git {}", args[0]), command, minutes)
     };
+    // For what others do in the repo at the same moment: `is_passing` knows it by what git says.
+    let run_again = |args: &[&str], is_passing: fn(&str) -> bool| {
+        let mut waits = [500, 1000, 2000, 4000].into_iter();
+        loop {
+            match (run(args), waits.next()) {
+                (Err(Broken::Error(why)), Some(wait)) if is_passing(&why) => {
+                    pause(Duration::from_millis(wait), &task.stop)?;
+                }
+                (done, _) => return done,
+            }
+        }
+    };
     let mut base = "HEAD";
     if git.agrees(&task.repo, &["remote", "get-url", "origin"])? {
         // A step of another job, or the user, may fetch at the same moment, and git then locks one of the two out.
-        let mut waits = [500, 1000, 2000, 4000].into_iter();
-        while let Err(why) = run(&["fetch", "-q", "origin"]) {
-            match (why, waits.next()) {
-                (Broken::Error(why), Some(wait)) if why.contains("lock") => {
-                    pause(Duration::from_millis(wait), &task.stop)?;
-                }
-                (why, _) => return Err(why),
-            }
-        }
+        run_again(&["fetch", "-q", "origin"], |why| why.contains("lock"))?;
         base = "origin/HEAD";
         if !git.agrees(&task.repo, &["rev-parse", "-q", "--verify", base])? {
             run(&["remote", "set-head", "origin", "--auto"])?;
@@ -166,9 +170,14 @@ fn make(task: &Task) -> Result<(), Broken> {
     }
     // Forced twice: git may remember a copy at this place that was cut short, and holds it locked.
     let work = task.work.to_string_lossy();
-    run(&[
+    let add = [
         "worktree", "add", "-q", "--force", "--force", "--detach", &work, base,
-    ])
+    ];
+    // When the last copy goes, git removes the folder `worktrees` too, maybe just when it is needed here. `put_away` does not
+    // take our lock against that: it would wait there for a fetch. And a step or the user may remove one too.
+    run_again(&add, |why| {
+        why.contains("/worktrees/") && why.contains("No such file or directory")
+    })
 }
 
 /// `copy` of a `setup`: brings files that git ignores from the folder of the user into a copy of the project.

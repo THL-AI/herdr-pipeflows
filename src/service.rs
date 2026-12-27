@@ -1,6 +1,7 @@
 //! `pipeflows serve`: the only one that changes jobs. It takes commands from the inbox, runs the steps and writes the state.
 
 use crate::agent::{Agent, Need, News};
+use crate::awake::Awake;
 use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
@@ -96,6 +97,7 @@ struct Service {
     beside: Beside,
     /// The jobs whose `ended` commands are given to `beside`.
     leaving: HashSet<String>,
+    awake: Awake,
     /// The jobs that the user started where the screen of an agent is read now. Until that is done no step of them begins,
     /// as it could take the tab, and none is cleared up.
     reading: HashSet<String>,
@@ -268,6 +270,7 @@ impl Service {
             running: HashMap::new(),
             beside: Beside::new(),
             leaving: HashSet::new(),
+            awake: Awake::default(),
             reading: HashSet::new(),
             closing: HashMap::new(),
             touched: HashSet::new(),
@@ -327,6 +330,9 @@ impl Service {
         if starts_work {
             self.launch()?;
         }
+        if cfg!(target_os = "macos") {
+            self.awake.keep(self.is_busy());
+        }
         self.forget();
         self.save()?;
         if starts {
@@ -338,6 +344,15 @@ impl Service {
             fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         }
         Ok(())
+    }
+
+    /// Whether something runs or is about to, also when that waits for the subscription limit. A card may wait for a Mac that sleeps.
+    fn is_busy(&self) -> bool {
+        self.jobs.values().any(|j| match j.status {
+            Status::Working => true,
+            Status::Queued => !self.control.stopped,
+            _ => false,
+        })
     }
 
     /// Does what the commands say, the oldest first, and returns the files that are done with.

@@ -1,4 +1,5 @@
 mod agent;
+mod awake;
 mod beside;
 mod card;
 mod check;
