@@ -1,0 +1,43 @@
+# A tag such as v0.1.0 becomes a release, with a binary for each system. install.sh takes the latest one.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        # `name` is what `uname -sm` says there. On Linux with musl, so that it runs on every distribution.
+        include:
+          - { name: Linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: Linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: Darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: Darwin-x86_64, os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools && echo "TARGET_CC=musl-gcc" >> "$GITHUB_ENV" # for SQLite, which is C
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: ./pack.sh target/${{ matrix.target }}/release/pipeflows pipeflows-${{ matrix.name }}.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: pipeflows-${{ matrix.name }}.tar.gz
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes install.sh pipeflows-*.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
