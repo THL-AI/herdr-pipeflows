@@ -91,7 +91,7 @@ class Test(unittest.TestCase):
         except FileNotFoundError:
             return {"stopped": False, "until": 0, "maxParallel": 1, "jobs": [], "cards": [], "feed": [], "timetable": []}  # the service has not written it yet
 
-    def until(self, test, seconds=60):  # what a test stops has to run for longer than this, or it ends by itself
+    def until(self, test, seconds=60):  # what comes by itself (a command that ends, the next time of a timer) has to come later than this, or it hides a failure
         end = time.time() + seconds
         while not (found := test(s := self.state())):
             self.assertLess(time.time(), end, f"it did not come to this: {json.dumps(s)[:3000]}")
@@ -942,7 +942,7 @@ class Test(unittest.TestCase):
         self.leave()
         time.sleep(62)
         self.serve()
-        self.until(lambda s: count() == 2)
+        self.until(lambda s: count() == 2, 40)  # the next regular time comes about 57 seconds from here, and must not be taken for the missed one
         time.sleep(3)
         self.assertEqual(count(), 2)
 
