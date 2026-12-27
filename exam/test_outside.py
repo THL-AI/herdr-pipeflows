@@ -248,6 +248,16 @@ class Test(unittest.TestCase):
         self.assertEqual(self.calls()[1]["session"], self.calls()[0]["session"])
         self.assertIn("This step is over", self.run_("hand-in", id, 1, "done", "late", code=1, text="x"))
 
+    def test_an_agent_may_not_stop_all_work(self):
+        id = self.begin(ONLY, answers=[{"sleep": 6}])
+        tab = self.called(1)[0]["term"]
+        self.until(lambda s: any(tab in j["terms"] for j in s["jobs"]))  # before that the engine does not know whose tab it is
+        for command in (["stop"], ["continue"], ["parallel", 3]):
+            self.assertIn("Only the user", self.run_(*command, code=1, HC_TERMINAL_ID=tab))
+        self.job(id, "done")
+        s = self.state()
+        self.assertEqual((s["stopped"], s["maxParallel"]), (False, 1))
+
     def test_the_service_starts_again_while_an_agent_works(self):
         f = self.file("p", ONLY)
         self.answers({"sleep": 2.5})
