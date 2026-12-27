@@ -824,6 +824,60 @@ fn a_case_called_else_and_a_way_back_before_the_start() {
     );
 }
 
+/// Several steps may give the same name, and what goes is only what a step after the target has given.
+#[test]
+fn going_back_leaves_what_no_later_step_gave() {
+    let d = folder("back-keeps");
+    let _service = serve(&d);
+    let write = step("write", json!({"gives": "change", "run": "echo written"}));
+    let show = json!({"needs": ["change"], "run": "echo \"<$IN_CHANGE>\""});
+    let once = "[ -e looked.ignored ] || { touch looked.ignored; exit 1; }";
+    let look = |to: &str| step("look", json!({"run": once, "back": {"to": to, "max": 1}}));
+    let fix = json!({"gives": "change", "run": "echo fixed"});
+
+    // `fix` is a way that the job never takes.
+    let test = step("test", json!({"else": "fix", "next": "end"}));
+    let steps = json!([
+        write,
+        step("docs", show.clone()),
+        look("docs"),
+        test,
+        step("fix", fix.clone())
+    ]);
+    let id = start_first(&d, &[("p", steps)]);
+    let j = job(&d, &id, "done");
+    assert_eq!(j["passed"].get("fix"), None);
+    for log in ["002-docs", "004-docs"] {
+        assert!(printed(&d, &id, log).contains("written"), "{log}");
+    }
+
+    // `extra` is before the step that sends back, but the route has left it out.
+    let route = |run: &str| {
+        let to = json!({"big": "extra", "small": "use"});
+        let mut route = step("sort", json!({"kind": "route", "run": run, "to": to}));
+        route.as_object_mut().unwrap().remove("gives");
+        route
+    };
+    let mut extra = step("extra", fix);
+    extra["next"] = json!("use");
+    let with = |run: &str| {
+        let used = step("use", show.clone());
+        json!([write, route(run), extra, used, look("sort")])
+    };
+    let id = start_first(&d, &[("q", with("echo small"))]);
+    job(&d, &id, "done");
+    for log in ["003-use", "006-use"] {
+        assert!(printed(&d, &id, log).contains("written"), "{log}");
+    }
+
+    // Now `extra` has run the first time, and what it gave goes.
+    let big_once = "if [ -e looked.ignored ]; then echo small; else echo big; fi";
+    let id = start_first(&d, &[("r", with(big_once))]);
+    job(&d, &id, "done");
+    assert!(printed(&d, &id, "004-use").contains("fixed"));
+    assert!(printed(&d, &id, "007-use").contains("<>"));
+}
+
 /// It works in the copy of the project, which goes with the job.
 #[test]
 fn a_cancel_waits_until_the_command_of_a_called_pipeline_has_ended() {

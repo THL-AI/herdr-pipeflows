@@ -49,6 +49,9 @@ pub struct Job {
     pub from: usize,
     /// The inputs, and what the steps gave: name -> text.
     pub results: BTreeMap<String, String>,
+    /// Name of a result -> id of the step that gave it, as several may give the same. What came with the start has none.
+    #[serde(default)]
+    pub givers: BTreeMap<String, String>,
     /// What agents wrote for the user about their results: name of the result -> text.
     pub briefs: BTreeMap<String, String>,
     /// What the whole job is about, in the words of an agent. Only the job that the user started has it.
@@ -277,6 +280,7 @@ fn new(
         briefs: BTreeMap::new(),
         about: String::new(),
         files: String::new(),
+        givers: BTreeMap::new(),
         passed: BTreeMap::new(),
         runs: vec![],
         agent: p["agent"].as_str().unwrap_or("claude").into(),
@@ -401,6 +405,21 @@ impl Job {
     pub fn is_at_work(&self) -> bool {
         let tab = self.tabs.get(text(&self.steps[self.at], "id"));
         self.is_by_agent() && tab.is_some_and(|t| self.has_its_work(t))
+    }
+
+    /// Takes away the results of the steps after the one with this index, and what the user would read about them.
+    /// A step that has not run may give the same name as an earlier one, whose result stays.
+    pub fn forget_after(&mut self, to: usize) {
+        let failed = text(&self.steps[self.at], "gives");
+        let (before, after) = self.steps.split_at(to + 1);
+        let gives = |steps: &[Value], name: &str| steps.iter().any(|s| text(s, "gives") == name);
+        self.results.retain(|name, _| match self.givers.get(name) {
+            Some(id) => before.iter().any(|s| text(s, "id") == id),
+            None => gives(before, name) || !gives(after, name),
+        });
+        // The step that sends back may have written about its failure, under a name that an earlier one gives too.
+        self.briefs
+            .retain(|name, _| name != failed && self.results.contains_key(name));
     }
 
     /// Keeps what an agent wrote for the user about the result of its step. An empty one takes the old one away,

@@ -870,6 +870,7 @@ impl Service {
         job.passed.insert(id.into(), way.into());
         if !gives.is_empty() {
             job.results.insert(gives.into(), result);
+            job.givers.insert(gives.into(), id.into());
         }
         self.move_to(job, to.unwrap_or(usize::MAX));
     }
@@ -919,10 +920,7 @@ impl Service {
         for s in &job.steps[to..] {
             job.passed.remove(text(s, "id"));
         }
-        for s in &job.steps[to + 1..] {
-            job.results.remove(text(s, "gives"));
-            job.briefs.remove(text(s, "gives"));
-        }
+        job.forget_after(to);
         if !by_user {
             let text = format!("{title} sent it back to {}", text(&job.steps[to], "title"));
             self.tell(job, &text, "back");
