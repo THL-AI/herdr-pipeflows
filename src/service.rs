@@ -4,10 +4,10 @@ use crate::agent::{Agent, Need, News};
 use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
-use crate::job::{By, Job, Outcome, Refusal, Run, Status, Tab, clip, now};
+use crate::job::{By, Job, Outcome, Refusal, Run, Status, clip, now};
 use crate::json::{has, list, text, texts};
 use crate::timers::Switch;
-use crate::{card, copy, folders, herdr, job, json, notice, pipeline, prices, state, timers};
+use crate::{card, copy, folders, herdr, job, json, notice, pipeline, prices, state, tab, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -376,22 +376,14 @@ impl Service {
                 self.cancel(job, "");
                 return Ok(true);
             }
-            // It is closed with the job. No step can have this id.
-            "log" => {
-                let address = text(command, "address").into();
-                let tab = Tab {
-                    address,
-                    ..Tab::default()
-                };
-                job.tabs.insert(inbox::LOG.into(), tab);
-            }
-            "try" => {
-                let address = text(command, "address");
-                if job.top(&self.jobs).is_over() {
-                    // The other tabs of the job are closed already.
+            // The user has opened it. It is closed when the job ends.
+            "tab" => {
+                let (which, address) = (text(command, "which"), text(command, "address"));
+                // The other tabs of a job that is over are closed already. Its log stays open, as it is there to be read.
+                if which == tab::TRY && job.top(&self.jobs).is_over() {
                     herdr::close(&[address]);
                 }
-                job.try_tab = address.into();
+                job.user_tabs.insert(which.into(), address.into());
             }
             "hand-in" | "plan" => {
                 if !job.takes(command["ticket"].as_u64().unwrap_or(0)) {
@@ -1315,7 +1307,7 @@ impl Service {
         let mut tabs: Vec<&str> = vec![];
         for job in called.chain([&*job]) {
             tabs.extend(job.tabs.values().map(|t| t.address.as_str()));
-            tabs.extend(Some(job.try_tab.as_str()).filter(|t| !t.is_empty()));
+            tabs.extend(job.user_tabs.values().map(String::as_str));
         }
         if !herdr::close(&tabs) {
             let text = "Herdr does not answer, so tabs of its agents may still be open";

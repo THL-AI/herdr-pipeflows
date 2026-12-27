@@ -4,6 +4,10 @@
 use crate::folders;
 use crate::job::Job;
 
+/// The tabs that the user opens with `pipeflows log` and `pipeflows try`. No step can be called so.
+pub const LOG: &str = "+log";
+pub const TRY: &str = "Try";
+
 pub struct Names {
     /// By this Herdr knows the tab. The same one after a crash, so that the program which that left behind is replaced and not doubled.
     pub name: String,
@@ -13,7 +17,7 @@ pub struct Names {
     pub title: String,
 }
 
-/// The names of the tab that a job has for a step, or for something else, under a word that no step can be called.
+/// The names of the tab that a job has for a step, or for the user: `LOG` or `TRY`.
 pub fn names(job: &Job, step: &str) -> Names {
     Names {
         name: hashed(&format!("{}/{step}", job.id)),

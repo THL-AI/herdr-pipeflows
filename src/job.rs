@@ -1,7 +1,7 @@
 //! A job: what `start` makes, the service moves on, and `jobs/<id>.json` keeps.
 
 use crate::json::{has, list, pairs, text, texts};
-use crate::{folders, inbox, pipeline, timers};
+use crate::{folders, inbox, pipeline, tab, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,8 +92,9 @@ pub struct Job {
     pub mcp: bool,
     /// Id of a step -> where its agent was last.
     pub tabs: BTreeMap<String, Tab>,
-    /// The address of the tab where the user has started a `try`, or "".
-    pub try_tab: String,
+    /// `tab::LOG` or `tab::TRY` -> the address of the tab that the user has opened so.
+    #[serde(default)]
+    pub user_tabs: BTreeMap<String, String>,
     /// The number of the current run. An agent has to name it, so that one whose step is over can change nothing.
     pub ticket: u64,
     /// The checklist of the agent: each item with its mark.
@@ -184,6 +185,20 @@ pub enum Outcome {
     /// The subscription limit is reached.
     Limit,
     Stopped,
+}
+
+/// The job that a file in `jobs/` holds.
+pub fn from_file(file: Value) -> Result<Job, String> {
+    let old_try = text(&file, "try_tab").to_string();
+    let mut job: Job = serde_json::from_value(file).map_err(|e| e.to_string())?;
+    // Older files have the tabs of the user in `try_tab` and among those of the agents.
+    if !old_try.is_empty() {
+        job.user_tabs.insert(tab::TRY.into(), old_try);
+    }
+    if let Some(log) = job.tabs.remove(tab::LOG) {
+        job.user_tabs.insert(tab::LOG.into(), log.address);
+    }
+    Ok(job)
 }
 
 /// Seconds since 1970.
@@ -346,7 +361,7 @@ fn new(
         agent: p["agent"].as_str().unwrap_or("claude").into(),
         mcp: p["mcp"] != false,
         tabs: BTreeMap::new(),
-        try_tab: String::new(),
+        user_tabs: BTreeMap::new(),
         ticket: 0,
         plan: vec![],
         feedback: String::new(),
@@ -695,6 +710,37 @@ mod tests {
     fn a_long_text_keeps_its_ends() {
         assert_eq!(clip("äöü", 3), "äöü");
         assert_eq!(clip("äbcdü", 4), "äb\n\n[...]\n\ndü");
+    }
+
+    #[test]
+    fn an_older_file_of_a_job_can_be_read() {
+        let folder = std::env::temp_dir().join(format!("pipeflows-job-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        std::fs::create_dir_all(folder.join(".pipeflows")).unwrap();
+        let file = folder.join(".pipeflows/p.json");
+        let step = json!({"id": "a", "title": "A", "kind": "check", "needs": ["input"], "gives": "b", "run": "true"});
+        let p = json!({"name": "p", "about": "x", "input": "x", "steps": [step]});
+        std::fs::write(&file, p.to_string()).unwrap();
+        let o = Start {
+            file: file.to_str().unwrap(),
+            text: "it",
+            ..Start::default()
+        };
+        let job = make(&o);
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        let mut old = json!(job.unwrap());
+        old.as_object_mut().unwrap().remove("user_tabs");
+        let tab = |address: &str| json!({"address": address, "pid": 0, "session": "", "told": 0});
+        old["tabs"] = json!({"a": tab("t1"), "+log": tab("t2")});
+        old["try_tab"] = json!("t3");
+        let job = from_file(old.clone()).unwrap();
+        assert_eq!(json!(job.tabs), json!({"a": tab("t1")}));
+        assert_eq!(json!(job.user_tabs), json!({"+log": "t2", "Try": "t3"}));
+
+        old["tabs"] = json!({});
+        old["try_tab"] = json!("");
+        assert!(from_file(old).unwrap().user_tabs.is_empty());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::command::as_text;
 use crate::herdr::{self, Trouble};
-use crate::job::{Job, now};
+use crate::job::{self, Job, now};
 use crate::json::{self, list, pairs, text};
 use crate::{folders, pipeline, state, tab, timers};
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ pub fn the_job(id: &str) -> Result<Job, String> {
     if !json::fits(id, "[a-z0-9-]+") || !file.exists() {
         return Err(format!("there is no job {id}"));
     }
-    json::read(&file).and_then(|j| serde_json::from_value(j).map_err(|e| e.to_string()))
+    json::read(&file).and_then(job::from_file)
 }
 
 /// Refuses in the tab of an agent what only the user may do.
@@ -137,9 +137,6 @@ pub fn cancel(id: &str) -> Result<String, String> {
     Ok(String::new())
 }
 
-/// Stands for the tab of `pipeflows log` among those of the steps. No step can be called so.
-pub const LOG: &str = "+log";
-
 /// `pipeflows log`: a tab with what the last command prints, also while it runs.
 pub fn log(id: &str) -> Result<String, String> {
     let job = the_job(id)?;
@@ -149,7 +146,7 @@ pub fn log(id: &str) -> Result<String, String> {
     let last = logs.map(|f| f.path()).max();
     let last = last.ok_or("Nothing has been printed yet.")?;
     let argv = ["tail", "-n", "+1", "-F", &last.to_string_lossy()].map(String::from);
-    open_tab(&job, "log", LOG, "Output", &folders::home(), &argv)
+    open_tab(&job, tab::LOG, "Output", &folders::home(), &argv)
 }
 
 /// `pipeflows try`: starts what the card asks the user to look at, in a tab of the job.
@@ -162,27 +159,25 @@ pub fn try_it(id: &str) -> Result<String, String> {
     let after = "bash -c -- \"$0\"; echo; echo 'It has ended. You can close this tab.'; exec bash";
     let argv = ["bash", "-c", after, command].map(String::from);
     let folder = folders::work(&job.root);
-    // A capital letter, as no step is called so.
-    open_tab(&job, "try", "Try", "Try it", &folder, &argv)
+    open_tab(&job, tab::TRY, "Try it", &folder, &argv)
 }
 
-/// Opens a tab of the job for the user, prints its address and tells it to the service, which closes the tab with the job.
-/// `step` stands for the tab among those of the steps, and `title` is what the user reads there.
+/// Opens a tab of the job for the user, prints its address and tells it to the service, which closes the tab when the job ends.
+/// `which` is `tab::LOG` or `tab::TRY`, and `title` is what the user reads there.
 fn open_tab(
     job: &Job,
-    command: &str,
-    step: &str,
+    which: &str,
     title: &str,
     folder: &Path,
     argv: &[String],
 ) -> Result<String, String> {
-    let names = tab::names(job, step);
+    let names = tab::names(job, which);
     let start = || herdr::start(&names.name, &names.space, &names.id, folder, argv);
     let address = herdr::again(start).map_err(|why| match why {
         Trouble::Away(_) => "Herdr does not answer. Try again in a moment.".into(),
         why => String::from(why),
     })?;
-    send(&json!({"cmd": command, "job": job.id, "address": address}))?;
+    send(&json!({"cmd": "tab", "job": job.id, "which": which, "address": address}))?;
     // Whoever has asked for the address need not wait for the names.
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{address}").and_then(|()| out.flush());
