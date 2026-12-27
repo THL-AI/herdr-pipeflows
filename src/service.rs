@@ -7,7 +7,7 @@ use crate::inbox::{self, Parts};
 use crate::job::{By, Job, Outcome, Refusal, Run, Status, Tab, clip, now};
 use crate::json::{has, list, text, texts};
 use crate::timers::Switch;
-use crate::{card, copy, folders, herdr, job, json, pipeline, prices, state, timers};
+use crate::{card, copy, folders, herdr, job, json, notice, pipeline, prices, state, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1370,6 +1370,7 @@ impl Service {
         }));
         self.tell(job, ask, "you");
         self.event(job, "waiting", ask);
+        notice::show(&format!("{}: needs you", job.project), ask);
     }
 
     /// Writes what has changed. The state comes last, so that whoever reads it finds the rest.
