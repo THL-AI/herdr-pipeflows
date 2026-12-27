@@ -407,7 +407,7 @@ impl Job {
 
     /// Whether it has the only place of its `single` pipeline, also while it waits for the user.
     fn has_place(&self) -> bool {
-        self.entered.is_some() && (!self.is_over() || self.is_leaving || self.is_clearing)
+        self.entered.is_some() && !self.is_through()
     }
 
     /// The job that this one, which is in line, waits for.
@@ -442,6 +442,11 @@ impl Job {
 
     pub fn is_over(&self) -> bool {
         self.status == Status::Done || self.status == Status::Cancelled
+    }
+
+    /// It is over, and the service has nothing left to do for it: it is cleared up and its last commands have run.
+    pub fn is_through(&self) -> bool {
+        self.is_over() && !self.is_leaving && !self.is_clearing
     }
 
     /// The user has cancelled it, and it is over as soon as its step has stopped.

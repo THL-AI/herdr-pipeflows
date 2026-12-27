@@ -2111,6 +2111,95 @@ fn a_single_pipeline_is_free_after_the_last_commands_of_a_cancelled_job() {
     });
 }
 
+/// A laptop may be closed for a weekend just when a job ends.
+#[test]
+fn a_job_that_ended_long_ago_is_cleared_up_before_it_is_forgotten() {
+    let d = folder("weekend");
+    make_repo(&d);
+    let on = json!([{"when": "ended", "title": "Down", "run": "echo \"$PIPEFLOWS_JOB\" >> ended"}]);
+    for (name, steps) in [
+        ("outer", json!([call("inner", json!({}))])),
+        ("inner", json!([step("a", json!({}))])),
+    ] {
+        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps, "on": on});
+        let file = d.join(format!("shop/.pipeflows/{name}.json"));
+        fs::write(file, p.to_string()).unwrap();
+    }
+    let ended = || fs::read_to_string(d.join("shop/ended")).unwrap_or_default();
+    let file = |id: &str| d.join(format!("home/jobs/{id}.json"));
+    let read = |id: &str| -> Value {
+        serde_json::from_str(&fs::read_to_string(file(id)).unwrap()).unwrap()
+    };
+    let is_through = |id: &str| {
+        let job = read(id);
+        job["is_leaving"] == false && job["is_clearing"] == false
+    };
+
+    // Each is a job with the one that it called.
+    let mut service = serve(&d);
+    let jobs = [(); 3].map(|()| {
+        let args = ["start", "--file", "shop/.pipeflows/outer.json", "it"];
+        let (code, out, err) = run(&d, &args);
+        assert_eq!(code, 0, "{err}");
+        let id = out.trim().to_string();
+        let called = job(&d, &id, "done")["children"]["inner"].clone();
+        let called = called.as_str().unwrap().to_string();
+        until("nothing is left to do", || {
+            (is_through(&id) && is_through(&called)).then_some(())
+        });
+        [id, called]
+    });
+    service.end("-TERM");
+    fs::remove_file(d.join("shop/ended")).unwrap();
+
+    // As if the service had ended before it could do all of this, two days ago.
+    let make_old = |id: &str, is_leaving: bool, is_clearing: bool| {
+        let mut job = read(id);
+        job["since"] = json!(job["since"].as_f64().unwrap() - 2.0 * 86_400.0);
+        job["is_leaving"] = json!(is_leaving);
+        job["is_clearing"] = json!(is_clearing);
+        fs::write(file(id), job.to_string()).unwrap();
+    };
+    let [[whole, in_whole], [part, in_part], [nothing, in_nothing]] = &jobs;
+    make_old(whole, true, true);
+    make_old(in_whole, true, false);
+    make_old(part, false, false);
+    make_old(in_part, true, false); // only the called one has something left
+    make_old(nothing, false, false);
+    make_old(in_nothing, false, false);
+    let work = d.join("home/work").join(whole);
+    in_shop(
+        &d,
+        &format!("git worktree add -q --detach {}", work.display()),
+    );
+
+    // The second service finds nothing to do.
+    for _ in 0..2 {
+        fs::remove_file(d.join("home/state.json")).unwrap(); // that of the service before
+        let mut service = serve(&d);
+        until("all is done", || {
+            jobs.iter().flatten().all(|id| is_through(id)).then_some(())
+        });
+        until("the state has none of them", || {
+            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+            let state: Value = serde_json::from_str(&state).unwrap();
+            (state["jobs"] == json!([])).then_some(())
+        });
+        service.end("-TERM");
+        assert!(!work.exists());
+        assert_eq!(in_shop(&d, "git worktree list").lines().count(), 1);
+        let ended = ended();
+        let mut ended: Vec<&str> = ended.lines().collect();
+        ended.sort_unstable();
+        let mut expected = [whole, in_whole, in_part];
+        expected.sort_unstable();
+        assert_eq!(ended, expected);
+    }
+    let (_, out, _) = run(&d, &["past", "shop", "5"]);
+    let past: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(past["jobs"].as_array().unwrap().len(), 6);
+}
+
 #[test]
 fn what_is_said_while_the_service_is_down_is_kept() {
     let d = folder("down");

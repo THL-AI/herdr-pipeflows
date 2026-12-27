@@ -32,12 +32,14 @@ pub fn jobs_and_unread() -> (BTreeMap<String, Job>, Vec<(PathBuf, String)>) {
     (jobs, unread)
 }
 
-/// Keeps the jobs that are in the state: all that are not over, and those that ended in the last day.
-/// Called ones stay as long as the job that the user started, which may still need them.
+/// Keeps the jobs that are in the state: all that are not over or that the service still has to do something for, and those that
+/// ended in the last day. A job that the user started and all that it called stay and go together, as they need each other.
 pub fn retain_shown(jobs: &mut BTreeMap<String, Job>) {
-    let is_old = |j: &Job| j.is_over() && now() - j.since >= DAY;
+    let open = jobs.values().filter(|j| !j.is_through());
+    let open: Vec<&str> = open.map(|j| j.root.as_str()).collect();
+    let is_old = |j: &&Job| now() - j.since >= DAY && !open.contains(&j.id.as_str());
     let roots = jobs.values().filter(|j| j.id == j.root);
-    let old: Vec<String> = roots.filter(|j| is_old(j)).map(|j| j.id.clone()).collect();
+    let old: Vec<String> = roots.filter(is_old).map(|j| j.id.clone()).collect();
     jobs.retain(|_, job| !old.contains(&job.root));
 }
 
@@ -286,6 +288,7 @@ pub fn past(project: &str, limit: usize) -> Result<String, String> {
     let jobs = jobs();
     let mut newest: Vec<&Job> = jobs.values().filter(|j| j.project == project).collect();
     newest.sort_by(|a, b| b.created.total_cmp(&a.created));
+    // Others see a job as over when it is cleared up. Its last commands may still run then, so this is not `is_through`.
     let mut roots: Vec<&str> = newest
         .iter()
         .filter(|j| j.id == j.root && j.is_over() && !j.is_clearing)
