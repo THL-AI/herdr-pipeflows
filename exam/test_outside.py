@@ -576,6 +576,13 @@ class Test(unittest.TestCase):
         id = self.begin(ONLY, {k: v for k, v in self.PROVE.items() if k != "back"}, answers=[{}])
         self.assertEqual(self.card(self.job(id, "waiting")["child"])["kind"], "stuck", "without a way back it is a card there")
 
+    def test_the_last_result_of_a_called_pipeline(self):
+        step = lambda id, says: {**HOOK, "id": id, "gives": id + "-out", "run": f"echo {says}"}
+        self.file("sub", step("one", "FIRST"), step("two", "SECOND"), **self.N)
+        self.job(self.begin(self.CALL, self.LAST, answers=[{}]), "done")
+        prompt = self.calls()[0]["prompt"]
+        self.assertEqual(("SECOND" in prompt, "FIRST" in prompt), (True, False), "without `gives` it is the result of the last step")
+
     def test_a_restart_inside_a_called_pipeline(self):
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
         id = self.begin(self.CALL, self.LAST, answers=[{"sleep": 2, "text": "FROM BELOW"}, {}])
