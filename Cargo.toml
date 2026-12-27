@@ -8,5 +8,6 @@ publish = false
 [dependencies]
 libc = "0.2.192"
 regex-lite = "0.1.9"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
