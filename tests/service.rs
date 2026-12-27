@@ -122,6 +122,14 @@ fn printed(d: &Path, id: &str, log: &str) -> String {
     fs::read_to_string(d.join(format!("home/logs/{id}/{log}.log"))).unwrap()
 }
 
+/// Puts a file beside the copies of the jobs, where their commands look for it.
+/// A job is shown as working a moment before the service makes that folder, so it may not be there yet.
+fn put_beside(d: &Path, name: &str) {
+    let work = d.join("home/work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join(name), "").unwrap();
+}
+
 fn is_alive(pid: &str) -> bool {
     let ps = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
     let state = String::from_utf8(ps.unwrap().stdout).unwrap();
@@ -224,8 +232,9 @@ fn the_service_ends_and_comes_back() {
     assert_eq!(run(&d, &["serve"]).0, 1, "only one runs in a folder");
     let pid_in = |log: &str| {
         until("it runs", || {
-            let pid = printed(&d, &first, log);
-            (!pid.is_empty()).then_some(pid)
+            // The log is made only after the job is shown as working.
+            let log = d.join(format!("home/logs/{first}/{log}.log"));
+            fs::read_to_string(log).ok().filter(|t| t.ends_with('\n'))
         })
     };
     let pid = pid_in("001-s0");
@@ -245,7 +254,7 @@ fn the_service_ends_and_comes_back() {
     kill.args(["-KILL", "--", &format!("-{}", pid.trim())]);
     assert!(kill.status().unwrap().success());
 
-    fs::write(d.join("home/work/go"), "").unwrap();
+    put_beside(&d, "go");
     let _service = serve(&d);
     job(&d, &second, "done");
     assert_eq!(job(&d, &first, "done")["states"], json!(["done"]));
@@ -387,15 +396,14 @@ fn a_service_that_is_killed_while_a_job_ends_loses_no_work() {
         let run =
             "ls; until [ -e ../go ]; do sleep 0.05; done; [ ! -e ../keep ] || echo x > work.txt";
         if is_kept {
-            fs::create_dir_all(d.join("home/work")).unwrap();
-            fs::write(d.join("home/work/keep"), "").unwrap();
+            put_beside(&d, "keep");
         }
         let id = start(&d, &[run], &["x"]);
         let mut service = serve(&d);
         job(&d, &id, "working");
         let file = d.join(format!("home/jobs/{id}.json"));
         let working = fs::read_to_string(&file).unwrap();
-        fs::write(d.join("home/work/go"), "").unwrap();
+        put_beside(&d, "go");
         job(&d, &id, "done");
         assert_eq!(kept(&d, &id), is_kept);
         service.end("-TERM");
@@ -456,7 +464,7 @@ fn leftovers_that_cannot_be_deleted_are_told_and_stop_no_new_copy() {
     let mut service = serve(&d);
     job(&d, &id, "working");
     let working = fs::read_to_string(&file).unwrap();
-    fs::write(d.join("home/work/go"), "").unwrap();
+    put_beside(&d, "go");
     // The second time as if the service was killed before it could write that the job is done.
     for times in 1..=2 {
         job(&d, &id, "done");
@@ -584,7 +592,7 @@ fn what_setup_brings_and_refuses() {
     });
     // Another service goes on in the same copy.
     service.end("-TERM");
-    fs::write(d.join("home/work/go"), "").unwrap();
+    put_beside(&d, "go");
     let _service = serve(&d);
     job(&d, &id, "done");
     assert_eq!(
@@ -825,7 +833,7 @@ fn a_step_is_marked_until_it_is_reached_again() {
     let make = step("make", json!({"run": wait}));
     let id = start_first(&d, &[("p", json!([make, step("review", review), ok]))]);
     let work = d.join("home/work");
-    let go = || fs::write(work.join("go"), "").unwrap();
+    let go = || put_beside(&d, "go");
     // Waits until `make` runs after so many returns.
     let marks = |returns: u64| {
         until(&format!("make runs after {returns} returns"), || {
@@ -848,7 +856,7 @@ fn a_step_is_marked_until_it_is_reached_again() {
     assert_eq!(marks(0), json!(["run", "", ""]));
     go();
     assert_eq!(marks(1), json!(["run", "back", ""]));
-    fs::write(work.join("good"), "").unwrap();
+    put_beside(&d, "good");
     go();
     answer("Good?", "no");
     // `review` was reached again and has passed.
@@ -860,7 +868,7 @@ fn a_step_is_marked_until_it_is_reached_again() {
     go();
     let question = "review failed 2 times. Try once more?";
     job(&d, &id, "waiting");
-    fs::write(work.join("good"), "").unwrap();
+    put_beside(&d, "good");
     answer(question, "again");
     answer("Good?", "no");
     assert_eq!(marks(5), json!(["run", "", "back"]));
@@ -913,7 +921,7 @@ fn a_case_called_else_and_a_way_back_before_the_start() {
         (&j["states"], &j["line"]),
         (&json!(["run", "back"]), &json!([0, 1]))
     );
-    fs::write(d.join("home/work/go"), "").unwrap();
+    put_beside(&d, "go");
     assert_eq!(
         job(&d, id.trim(), "done")["states"],
         json!(["done", "done"])
