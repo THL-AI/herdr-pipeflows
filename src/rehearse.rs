@@ -1,6 +1,7 @@
 //! `pipeflows rehearse`: tries the commands of a pipeline on a copy of the project, before the first real run.
 
-use crate::command::{self, Started, program};
+use crate::command::{self, Started};
+use crate::git::BY_HAND;
 use crate::json::{self, has, list, name_fits, pairs, text, texts};
 use crate::{copy, folders, pipeline};
 use serde_json::{Map, Value, json};
@@ -214,19 +215,7 @@ fn read(file: &Path) -> Result<Value, String> {
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
-    let done = program("git")
-        .args(args)
-        .current_dir(folder)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    if done.status.success() {
-        return Ok(String::from_utf8_lossy(&done.stdout).trim().into());
-    }
-    let why = [done.stderr, done.stdout].concat();
-    let why = String::from_utf8_lossy(&why);
-    Err(format!("git {}: {}", args.join(" "), why.trim()))
+    Ok(BY_HAND.ask(folder, args)?)
 }
 
 /// `new`: the copy. The folder of the user is only read.
@@ -382,7 +371,7 @@ fn setup(case: &Case, p: &Value) -> Result<Vec<String>, String> {
     let work = case.folder.join("work");
     let files = texts(setup, "copy");
     let (_, own) = folders::repo_of(&case.file)?;
-    copy::bring(&files, Path::new(&own), &work, copy::copy_all)?;
+    copy::bring(&BY_HAND, &files, Path::new(&own), &work, copy::copy_all)?;
     let copied = match files.is_empty() {
         true => "nothing".into(),
         false => files.join(", "),

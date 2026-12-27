@@ -20,7 +20,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// How long a command may clean up after itself when it is stopped.
-const GRACE: Duration = Duration::from_secs(5);
+pub const GRACE: Duration = Duration::from_secs(5);
 
 /// How often to look whether a command is over.
 pub const LOOK: Duration = Duration::from_millis(50);
@@ -209,7 +209,7 @@ pub struct Task {
     pub setups: Vec<Value>,
     log: PathBuf,
     pub minutes: f64,
-    stop: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
 }
 
 /// Why a run ended before the command of its step did.
@@ -249,6 +249,16 @@ impl From<io::Error> for Broken {
 impl From<String> for Broken {
     fn from(why: String) -> Broken {
         Broken::Error(why)
+    }
+}
+
+/// For those who only tell why.
+impl From<Broken> for String {
+    fn from(broken: Broken) -> String {
+        match broken {
+            Broken::Stopped => "It was stopped".into(),
+            Broken::Late(why) | Broken::Error(why) => why,
+        }
     }
 }
 

@@ -7,6 +7,7 @@ mod copy;
 mod doctor;
 mod draw;
 mod folders;
+mod git;
 mod herdr;
 mod inbox;
 mod job;

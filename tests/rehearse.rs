@@ -200,8 +200,7 @@ fn setup() {
     let words = [
         "copied: .env, dep?, */*.key",
         "ready\n-- exit code 0",
-        "changed files that git keeps",
-        "a.txt",
+        "changed files that git keeps, and an agent could commit them:\n M a.txt",
     ];
     has(&out, &words);
     has(

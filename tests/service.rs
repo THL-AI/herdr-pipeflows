@@ -449,6 +449,266 @@ fn a_service_that_is_killed_while_a_job_ends_loses_no_work() {
     }
 }
 
+/// A service whose git hangs in `diff`, `status`, `remove` (of a worktree) or `make` (before it makes one) while there is a file `hang-diff` and so on.
+/// It makes a file `hangs-diff` then. `remove` deletes a file of the copy before that.
+fn serve_with_slow_git(d: &Path) -> Service {
+    let real = in_shop(d, "command -v git");
+    let script = format!(
+        r#"#!/bin/bash
+        case "$1 $2" in "diff --shortstat") it=diff;; "status --porcelain") it=status;; "rev-parse --git-common-dir") it=make;; "worktree remove") it=remove;; esac
+        if [ -e "{d}/hang-$it" ]; then
+          [ $it != remove ] || rm "${{@: -1}}/a.txt"
+          touch "{d}/hangs-$it"
+          while [ -e "{d}/hang-$it" ]; do sleep 0.05; done
+        fi
+        exec {real}"#,
+        d = d.display(),
+        real = format_args!("{} \"$@\"", real.trim()),
+    );
+    let bin = d.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("git"), script).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    serve_with(d, &[("PATH", Path::new(&path))])
+}
+
+/// The service takes a command and writes its state, long before git gives up.
+#[track_caller]
+fn is_awake(d: &Path) {
+    let began = Instant::now();
+    assert_eq!(run(d, &["parallel", "3"]).0, 0);
+    until("the state shows it", || {
+        let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+        let state: Value = serde_json::from_str(&state).unwrap();
+        (state["maxParallel"] == 3).then_some(())
+    });
+    assert!(began.elapsed() < Duration::from_secs(5));
+}
+
+#[track_caller]
+fn ends_in_time(service: &mut Service) {
+    let began = Instant::now();
+    service.end("-TERM");
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(15), "{took:?}");
+}
+
+#[test]
+fn a_git_that_hangs_at_the_end_of_a_run_holds_up_nothing() {
+    let d = folder("slow-run");
+    make_repo(&d);
+    fs::write(d.join("hang-diff"), "").unwrap();
+    let mut service = serve_with_slow_git(&d);
+    let wait = "until [ -e ../go ]; do sleep 0.05; done";
+    let id = start(&d, &["true", wait], &["x"]);
+    until("git hangs", || d.join("hangs-diff").exists().then_some(()));
+    is_awake(&d);
+    until("the job goes on", || {
+        (job(&d, &id, "working")["at"] == 1).then_some(())
+    });
+    ends_in_time(&mut service);
+}
+
+#[test]
+fn a_git_that_hangs_at_the_end_of_a_job_holds_up_nothing() {
+    let d = folder("slow-job");
+    make_repo(&d);
+    fs::write(d.join("hang-status"), "").unwrap();
+    let mut service = serve_with_slow_git(&d);
+    let id = start(&d, &["true"], &["x"]);
+    until("git hangs", || {
+        d.join("hangs-status").exists().then_some(())
+    });
+    is_awake(&d);
+    let other = start(&d, &["true"], &["x"]);
+    until("another job runs", || {
+        d.join(format!("home/logs/{other}/001-s0.log"))
+            .exists()
+            .then_some(())
+    });
+    ends_in_time(&mut service);
+    assert_eq!(
+        job(&d, &id, "working")["note"],
+        "clears up its copy of the project"
+    );
+
+    // The next service goes on with that, and does not run the step again.
+    fs::remove_file(d.join("hang-status")).unwrap();
+    let _service = serve(&d);
+    let j = job(&d, &id, "done");
+    assert_eq!(j["results"].as_array().unwrap().len(), 1);
+    assert!(!kept(&d, &id));
+}
+
+/// Git lets nobody check out a branch that is still checked out in the copy of another job.
+#[test]
+fn what_a_hook_starts_waits_until_the_copy_of_the_job_before_it_is_cleared_up() {
+    let d = folder("slow-next");
+    make_repo(&d);
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
+    let write = |name: &str, steps: Value, more: Value| {
+        let mut p = json!({"name": name, "about": "x", "input": "x", "steps": steps});
+        for (key, value) in more.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        let file = format!("shop/.pipeflows/{name}.json");
+        fs::write(d.join(file), p.to_string()).unwrap();
+    };
+    let begin = |name: &str| {
+        let file = format!("shop/.pipeflows/{name}.json");
+        let (code, id, err) = run(&d, &["start", "--file", &file, "feat-1"]);
+        assert_eq!(code, 0, "{err}");
+        id.trim().to_string()
+    };
+    let commit = "git checkout -q -b \"$IN_INPUT\"; echo two > a.txt; git commit -qam two";
+    let next = json!({"on": [{"when": "done", "hook": "next", "with": {"input": "input"}}]});
+    write("first", json!([step("a", json!({"run": commit}))]), next);
+    // Whatever its first step is: a command, a question to the user or a call.
+    let run_it = "git checkout -q \"$IN_INPUT\" && cat a.txt";
+    let ask = json!({"id": "ask", "title": "Ask", "kind": "human", "needs": ["input"], "gives": "ask-out", "ask": "Go on?"});
+    let listens = || json!({"hook": "next"});
+    write(
+        "next",
+        json!([step("a", json!({"run": run_it}))]),
+        json!({}),
+    );
+    write("asks", json!([ask]), listens());
+    write("calls", json!([call("other", json!({}))]), listens());
+    write("other", json!([step("a", json!({}))]), json!({}));
+
+    let state = || -> Value {
+        let text = fs::read_to_string(d.join("home/state.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let of = |name: &str| {
+        let state = state();
+        let mut jobs = state["jobs"].as_array().unwrap().iter();
+        jobs.find(|j| j["pipeline"] == name && j["title"] == "feat-1")
+            .cloned()
+    };
+    let all_wait = || {
+        for name in ["next", "asks", "calls"] {
+            let j = of(name).unwrap();
+            let expected = (
+                &json!("queued"),
+                &json!("waits until the copy of feat-1 is cleared up"),
+            );
+            assert_eq!((&j["status"], &j["note"]), expected, "{name}");
+            assert_eq!(j["children"], json!({}), "{name}");
+        }
+        assert_eq!(state()["cards"], json!([]));
+    };
+
+    fs::write(d.join("hang-remove"), "").unwrap();
+    // Hooks are only for the projects that it knows.
+    let (code, _, err) = run(&d, &["check", "shop/.pipeflows/first.json"]);
+    assert_eq!(code, 0, "{err}");
+    let mut service = serve_with_slow_git(&d);
+    let first = begin("first");
+    until("git hangs", || {
+        d.join("hangs-remove").exists().then_some(())
+    });
+    is_awake(&d);
+    all_wait();
+    // They take no place, and nobody else waits.
+    write(
+        "free",
+        json!([step("a", json!({"run": "touch ../free"}))]),
+        json!({}),
+    );
+    begin("free");
+    until("another job runs", || {
+        d.join("home/work/free").exists().then_some(())
+    });
+    all_wait();
+
+    // The next service knows it too.
+    ends_in_time(&mut service);
+    fs::remove_file(d.join("hangs-remove")).unwrap();
+    let _service = serve_with_slow_git(&d);
+    is_awake(&d);
+    std::thread::sleep(Duration::from_secs(1));
+    all_wait();
+    assert_eq!(
+        job(&d, &first, "working")["note"],
+        "clears up its copy of the project"
+    );
+
+    fs::remove_file(d.join("hang-remove")).unwrap();
+    job(&d, &first, "done");
+    for (name, status) in [("next", "done"), ("asks", "waiting"), ("calls", "done")] {
+        let j = until(&format!("{name} is {status}"), || {
+            of(name).filter(|j| j["status"] == status)
+        });
+        if name == "next" {
+            assert_eq!(printed(&d, j["id"].as_str().unwrap(), "001-a"), "two\n");
+        }
+    }
+}
+
+#[test]
+fn a_git_that_hangs_before_a_step_can_be_stopped() {
+    let d = folder("slow-make");
+    make_repo(&d);
+    fs::write(d.join("hang-make"), "").unwrap();
+    let mut service = serve_with_slow_git(&d);
+    let id = start(&d, &["true"], &["x"]);
+    until("git hangs", || d.join("hangs-make").exists().then_some(()));
+    ends_in_time(&mut service);
+
+    fs::write(d.join("home/settings.json"), r#"{"stepMinutes": 0.02}"#).unwrap();
+    let _service = serve_with_slow_git(&d);
+    let j = job(&d, &id, "waiting");
+    let why = j["results"][1]["text"].as_str().unwrap();
+    assert!(why.starts_with("git rev-parse in ") && why.ends_with("no answer in 1.2 s"));
+}
+
+#[test]
+fn a_copy_that_git_does_not_clear_up_in_time() {
+    let d = folder("slow-end");
+    make_repo(&d);
+    // Git gets three seconds.
+    fs::write(d.join("home/settings.json"), r#"{"stepMinutes": 0.05}"#).unwrap();
+    let _service = serve_with_slow_git(&d);
+    let copies = || in_shop(&d, "git worktree list").lines().count();
+
+    fs::write(d.join("hang-status"), "").unwrap();
+    let id = start(&d, &["true"], &["x"]);
+    job(&d, &id, "done");
+    assert!(kept(&d, &id));
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    assert!(state.contains(&format!("{id}, as git did not answer in time")));
+    assert!(d.join("home/work").join(&id).join("a.txt").exists());
+    assert_eq!(copies(), 2);
+    fs::remove_file(d.join("hang-status")).unwrap();
+
+    // One that was stopped halfway is not called whole.
+    fs::write(d.join("hang-remove"), "").unwrap();
+    let id = start(&d, &["true"], &["x"]);
+    job(&d, &id, "done");
+    assert!(d.join("hangs-remove").exists());
+    assert!(!kept(&d, &id));
+    let old = d.join(format!("home/work/{id}.old"));
+    assert!(old.join("1/.git").exists() && !old.join("1/a.txt").exists());
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let said = format!(
+        "Leftovers that could not be deleted are in {}.",
+        old.display()
+    );
+    assert!(state.contains(&said));
+}
+
+#[test]
+fn a_card_says_how_much_has_changed() {
+    let d = folder("counted");
+    let _service = serve(&d);
+    let id = start(&d, &["echo x > a.txt; exit 1"], &["x"]);
+    until("the card says it", || {
+        card_text(&d, &id).contains("1 file changed").then_some(())
+    });
+}
+
 /// Gives the user their rights back at the end, also when the test fails, or the folder could not be emptied for the next run.
 struct Rights<'a>(&'a Path);
 

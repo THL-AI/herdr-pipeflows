@@ -1,12 +1,14 @@
 //! The copy of the project where a job works: a git worktree of its own. The folder of the user is only read.
 
 use crate::command::{Broken, Task, bash, program};
-use crate::folders::{self, git};
+use crate::folders;
+use crate::git::Git;
 use crate::json::{self, fits, texts};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fs, io};
@@ -17,6 +19,25 @@ static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new
 /// How long one git command may take. A remote that does not answer must not hold a job up for as long as a step may work.
 const GIT_MINUTES: f64 = 10.0;
 
+/// The same for a question that git answers at once if nothing is wrong.
+const ANSWER_MINUTES: f64 = 1.0;
+
+/// The same for the number of changes, which is only nice to know.
+const COUNT_MINUTES: f64 = 1.0 / 6.0;
+
+/// How git runs for a job. No call may take longer than a step.
+fn git(minutes: f64, step_minutes: f64, stop: &AtomicBool) -> Git<'_> {
+    Git {
+        seconds: minutes.min(step_minutes) * 60.0,
+        stop,
+    }
+}
+
+/// How git runs while the copy is made.
+fn git_of(task: &Task) -> Git<'_> {
+    git(GIT_MINUTES, task.minutes, &task.stop)
+}
+
 /// Makes the copy when there is none yet, and does each `setup` of the job that it has not had.
 pub fn prepare(task: &Task) -> Result<(), Broken> {
     // The file is there only when git has finished the copy. One that was cut short is made anew.
@@ -26,7 +47,7 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
         // A mark without its copy goes first: what is made now may be cut short too.
         gone(fs::remove_file(&file))?;
         make(task)?;
-        let base = git(&task.work, &["rev-parse", "HEAD"])?;
+        let base = git_of(task).ask(&task.work, &["rev-parse", "HEAD"])?;
         made = json!({"base": base, "setups": []});
         json::write(&file, &made).map_err(Broken::Error)?;
     }
@@ -35,7 +56,8 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
         if had.contains(setup) {
             continue;
         }
-        bring(&texts(setup, "copy"), &task.repo, &task.work, |from, to| {
+        let files = texts(setup, "copy");
+        bring(&git_of(task), &files, &task.repo, &task.work, |from, to| {
             put(task, from, to)
         })?;
         if json::has(setup, "run") {
@@ -57,32 +79,38 @@ fn gone(removed: io::Result<()>) -> io::Result<()> {
 }
 
 /// The lock of the repo that a folder belongs to.
-fn lock(folder: &Path) -> Arc<Mutex<()>> {
+fn lock(git: &Git, folder: &Path) -> Result<Arc<Mutex<()>>, Broken> {
     // Two folders of the user may be worktrees of one repo.
-    let repo = git(folder, &["rev-parse", "--git-common-dir"])
-        .ok()
-        .and_then(|repo| folder.join(repo).canonicalize().ok());
+    let repo = git.ask(folder, &["rev-parse", "--git-common-dir"])?;
+    let repo = folder.join(repo).canonicalize()?;
     let mut all = MAKING.lock().unwrap_or_else(PoisonError::into_inner);
-    all.entry(repo.unwrap_or(folder.into()))
-        .or_default()
-        .clone()
+    Ok(all.entry(repo).or_default().clone())
 }
 
-/// Starts from the default branch as it is on the remote now. Without a remote: from what the user has committed.
-fn make(task: &Task) -> Result<(), Broken> {
-    let lock = lock(&task.repo);
-    let _alone = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    gone(fs::remove_dir_all(&task.work))?;
-    // The service was killed while it removed a copy. What cannot be deleted stays, and is told when the job ends.
-    let old = folders::old(&task.root);
+/// Deletes what is left of copies that were on their way out when the service was killed. What cannot be deleted stays.
+fn clear_old(git: &Git, id: &str, repo: &Path) -> Result<(), Broken> {
+    let old = folders::old(id);
     for left in fs::read_dir(&old).into_iter().flatten().flatten() {
         let left = left.path();
         let _ = fs::remove_dir_all(&left);
         // Git may still know it, or not any more.
         let left = left.to_string_lossy();
-        let _ = git(&task.repo, &["worktree", "remove", "-f", "-f", &left]);
+        let forget = ["worktree", "remove", "-f", "-f", &left];
+        if let Err(Broken::Stopped) = git.ask(repo, &forget) {
+            return Err(Broken::Stopped);
+        }
     }
-    let _ = fs::remove_dir(&old);
+    let _ = fs::remove_dir(&old); // only when it is empty
+    Ok(())
+}
+
+/// Starts from the default branch as it is on the remote now. Without a remote: from what the user has committed.
+fn make(task: &Task) -> Result<(), Broken> {
+    let git = git_of(task);
+    let lock = lock(&git, &task.repo)?;
+    let _alone = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    gone(fs::remove_dir_all(&task.work))?;
+    clear_old(&git, &task.root, &task.repo)?; // what stays is told when the job ends
     fs::create_dir_all(folders::home().join("work"))?;
     let run = |args: &[&str]| {
         let mut command = task.at(&task.repo, program("git"));
@@ -95,7 +123,7 @@ fn make(task: &Task) -> Result<(), Broken> {
         task.must(&format!("git {}", args[0]), command, minutes)
     };
     let mut base = "HEAD";
-    if git(&task.repo, &["remote", "get-url", "origin"]).is_ok() {
+    if git.agrees(&task.repo, &["remote", "get-url", "origin"])? {
         // A step of another job, or the user, may fetch at the same moment, and git then locks one of the two out.
         let mut waits = [500, 1000, 2000, 4000].into_iter();
         while let Err(why) = run(&["fetch", "-q", "origin"]) {
@@ -107,7 +135,7 @@ fn make(task: &Task) -> Result<(), Broken> {
             }
         }
         base = "origin/HEAD";
-        if git(&task.repo, &["rev-parse", "-q", "--verify", base]).is_err() {
+        if !git.agrees(&task.repo, &["rev-parse", "-q", "--verify", base])? {
             run(&["remote", "set-head", "origin", "--auto"])?;
         }
     }
@@ -120,7 +148,8 @@ fn make(task: &Task) -> Result<(), Broken> {
 
 /// `copy` of a `setup`: brings files that git ignores from the folder of the user into a copy of the project.
 /// What is in the copy already stays as it is. `put` copies one file or folder; `rehearse` has a simpler one.
-pub fn bring<E: From<String>>(
+pub fn bring<E: From<String> + From<Broken>>(
+    git: &Git,
     patterns: &[&str],
     repo: &Path,
     copy: &Path,
@@ -137,7 +166,7 @@ pub fn bring<E: From<String>>(
             // The slash says that it is a folder, which git cannot see where there is none yet.
             let slash = if from.is_dir() { "/" } else { "" };
             let shown = format!("{}{slash}", name.display());
-            if git(copy, &["check-ignore", "--", &shown]).is_err() {
+            if !git.agrees(copy, &["check-ignore", "--", &shown])? {
                 return Err(format!(
                     "setup: git does not ignore {shown}, so a step could commit it. Put it in .gitignore, or in .git/info/exclude"
                 )
@@ -216,38 +245,118 @@ fn find(folder: &Path, pattern: &str) -> Vec<PathBuf> {
 }
 
 /// How much was changed in the copy since it began, in the words of git and not in those of an agent. None: git cannot say it.
-pub fn changed(id: &str) -> Option<String> {
+pub fn changed(id: &str, step_minutes: f64, stop: &AtomicBool) -> Option<String> {
     let made = json::read(&folders::made(id)).ok()?;
     let diff = ["diff", "--shortstat", json::text(&made, "base")];
-    let out = git(&folders::work(id), &diff).ok()?;
+    let git = git(COUNT_MINUTES, step_minutes, stop);
+    let out = git.ask(&folders::work(id), &diff).ok()?;
     Some(out.trim().into())
 }
 
 /// Removes the copy of a job that is over, but not what would be lost with it. Returns what the user has to know of what stays.
-pub fn remove(id: &str, repo: &Path) -> Vec<String> {
-    let mut stays = vec![];
-    if is_kept(id, repo) {
-        let work = folders::work(id);
-        stays.push(format!("Its work is kept in {}", work.display()));
+/// None: it was stopped before it was done, and has to be called again.
+pub fn remove(id: &str, repo: &Path, step_minutes: f64, stop: &AtomicBool) -> Option<Vec<String>> {
+    let (mut stays, old) = (vec![], folders::old(id));
+    let mut is_work_in_old = false;
+    match put_away(id, repo, step_minutes, stop) {
+        // Last, as a copy without this mark is taken for one that was cut short, and is made anew.
+        Ok(None) => _ = fs::remove_file(folders::made(id)),
+        Ok(Some(kept)) => {
+            let why = if kept.is_late {
+                ", as git did not answer in time"
+            } else {
+                ""
+            };
+            stays.push(format!("Its work is kept in {}{why}", kept.place.display()));
+            is_work_in_old = kept.place.starts_with(&old);
+        }
+        Err(_) => return None,
     }
-    let old = folders::old(id);
     let _ = fs::remove_dir(&old); // only when it is empty
-    if old.exists() {
+    if old.exists() && !is_work_in_old {
         let old = old.display();
         stays.push(format!(
             "Leftovers that could not be deleted are in {old}. No work is in them"
         ));
     }
-    stays
+    Some(stays)
 }
 
-/// Removes the copy, or as much of it as can be deleted, if nothing would be lost with it. True: it is kept whole.
-fn is_kept(id: &str, repo: &Path) -> bool {
+/// A copy that is still whole.
+struct Kept {
+    place: PathBuf,
+    /// Only because git did not answer in time.
+    is_late: bool,
+}
+
+/// Removes the copy, or as much of it as can be deleted, if nothing would be lost with it. The only error is `Stopped`.
+fn put_away(
+    id: &str,
+    repo: &Path,
+    step_minutes: f64,
+    stop: &AtomicBool,
+) -> Result<Option<Kept>, Broken> {
+    let slow = git(GIT_MINUTES, step_minutes, stop);
+    let git = git(ANSWER_MINUTES, step_minutes, stop);
     let work = folders::work(id);
     if !work.exists() {
-        return false;
+        clear_old(&slow, id, repo)?; // the last service was ended while it did this
+        return Ok(None);
     }
-    let nothing = |args: &[&str]| git(&work, args).is_ok_and(|out| out.is_empty());
+    let kept = |place: &Path, is_late| {
+        let place = place.into();
+        Ok(Some(Kept { place, is_late }))
+    };
+    match would_lose(&git, &work) {
+        Ok(false) => {}
+        Ok(true) => return kept(&work, false),
+        Err(Broken::Stopped) => return Err(Broken::Stopped),
+        Err(_) => return kept(&work, true),
+    }
+    // The service may be killed at any moment here, and the next one then goes on with this. So the copy
+    // goes away at once, and only then in parts: at its place there is all of it or nothing.
+    // Leftovers of an earlier copy may be there, and git would move this one into them.
+    let old = folders::old(id);
+    let free = (1..).map(|n| old.join(n.to_string())).find(|f| !f.exists());
+    let to = free.expect("there is always one more number");
+    if fs::create_dir_all(&old).is_err() {
+        return kept(&work, false);
+    }
+    let (from_text, to_text) = (work.to_string_lossy(), to.to_string_lossy());
+    match git.ask(repo, &["worktree", "move", &from_text, &to_text]) {
+        Ok(_) => {}
+        Err(Broken::Stopped) => return Err(Broken::Stopped),
+        Err(why) => {
+            if !work.exists() {
+                // It was stopped after it had moved the folder, and before it wrote down where that is.
+                let _ = fs::rename(&to, &work);
+            }
+            let place = if work.exists() { &work } else { &to };
+            return kept(place, matches!(why, Broken::Late(_)));
+        }
+    }
+    // Once more, as something may have written there until now. While git only looks, the copy is whole and can go back.
+    let is_late = match would_lose(&git, &to) {
+        Ok(false) => None,
+        Ok(true) => Some(false),
+        Err(Broken::Stopped) => return Err(Broken::Stopped),
+        Err(_) => Some(true),
+    };
+    if let Some(is_late) = is_late {
+        let _ = git.ask(repo, &["worktree", "move", &to_text, &from_text]);
+        let place = if work.exists() { &work } else { &to };
+        return kept(place, is_late);
+    }
+    // From here on files are missing in it, so it never goes back, however this ends. `--force`: git would look
+    // again first, and when it is stopped then nobody knows whether the copy is still whole.
+    match slow.ask(repo, &["worktree", "remove", "--force", &to_text]) {
+        Err(Broken::Stopped) => Err(Broken::Stopped),
+        _ => Ok(None), // what could not be deleted are leftovers
+    }
+}
+
+/// Whether there is work in a copy that is in no commit, or commits that are on no branch. Also when git cannot say it.
+fn would_lose(git: &Git, copy: &Path) -> Result<bool, Broken> {
     // Said in full, as the settings of the user may hide such files.
     let status = [
         "status",
@@ -263,29 +372,14 @@ fn is_kept(id: &str, repo: &Path) -> bool {
         "--branches",
         "--remotes",
     ];
-    if !nothing(&status) || !nothing(&commits) {
-        return true;
+    for args in [&status[..], &commits] {
+        match git.ask(copy, args) {
+            Ok(out) if out.is_empty() => {}
+            Ok(_) | Err(Broken::Error(_)) => return Ok(true),
+            Err(why) => return Err(why),
+        }
     }
-    // The service may be killed at any moment here, and the next one then runs the last step again. So the copy
-    // goes away at once, and only then in parts: at its place there is all of it or nothing.
-    // Leftovers of an earlier copy may be there, and git would move this one into them.
-    let old = folders::old(id);
-    let free = (1..).map(|n| old.join(n.to_string())).find(|f| !f.exists());
-    let to = free.expect("there is always one more number");
-    let (from, to) = (work.to_string_lossy(), to.to_string_lossy());
-    if fs::create_dir_all(&old).is_err() || git(repo, &["worktree", "move", &from, &to]).is_err() {
-        return true;
-    }
-    // Either git refuses and touches nothing, and then the copy can go back. Or it could not delete some file:
-    // then it has forgotten the copy, will not move it, and what is left are leftovers.
-    if git(repo, &["worktree", "remove", &to]).is_err()
-        && git(repo, &["worktree", "move", &to, &from]).is_ok()
-    {
-        return true;
-    }
-    // Last, as a copy without this mark is taken for one that was cut short, and is made anew.
-    let _ = fs::remove_file(folders::made(id));
-    false
+    Ok(false)
 }
 
 #[cfg(test)]
