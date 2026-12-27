@@ -413,6 +413,14 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(["red, please" in c["prompt"] for c in self.calls()], [False, True, False])
 
+    def test_a_fresh_agent_gets_the_answer_in_its_conversation(self):
+        id = self.begin(ONLY, REVIEW, answers=[{}, {"outcome": "ask", "summary": "Red or blue?"}, {}])
+        self.pick(id, "reply", "red, please", kind="question")
+        self.job(id, "done")
+        _, asked, answered = self.calls()
+        self.assertIn("red, please", answered["prompt"])
+        self.assertEqual((answered["session"], answered["same"]), (asked["session"], True), "a new agent would not know the question")
+
     def test_an_agent_that_forgets_the_result(self):
         self.settings(quietSeconds=2)
         id = self.begin(ONLY, answers=[{"forget": 1}, {"forget": 1}])
