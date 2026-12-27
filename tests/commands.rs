@@ -85,6 +85,24 @@ fn commands_are_read_by_bash_and_looked_at_for_a_mac() {
 }
 
 #[test]
+fn commands_are_read_by_the_bash_that_runs_them() {
+    let d = folder("which-bash");
+    let file = "shop/.pipeflows/p.json";
+    fs::write(d.join(file), pipeline("p", command("true"))).unwrap();
+    assert_eq!(run(&d, &["check", file]).0, 0);
+    // The data folder is on the PATH of jobs, but not on that of this test.
+    let bash = d.join("home/bash");
+    fs::write(&bash, "#!/bin/sh\necho the bash of jobs >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&bash, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, _, err) = run(&d, &["check", file]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("bash cannot read its command: the bash of jobs"),
+        "{err}"
+    );
+}
+
+#[test]
 fn an_agent_is_looked_for_where_commands_find_it() {
     let d = folder("installed");
     let mut p: Value = serde_json::from_str(&pipeline("p", command("true"))).unwrap();
