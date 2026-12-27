@@ -91,7 +91,7 @@ class Test(unittest.TestCase):
         except FileNotFoundError:
             return {"stopped": False, "until": 0, "maxParallel": 1, "jobs": [], "cards": [], "feed": [], "timetable": []}  # the service has not written it yet
 
-    def until(self, test, seconds=60):
+    def until(self, test, seconds=60):  # what a test stops has to run for longer than this, or it ends by itself
         end = time.time() + seconds
         while not (found := test(s := self.state())):
             self.assertLess(time.time(), end, f"it did not come to this: {json.dumps(s)[:3000]}")
@@ -314,7 +314,7 @@ class Test(unittest.TestCase):
         self.assertEqual(r.returncode, 1, "a second service in the same folder")
 
     def test_stop_continue_and_cancel(self):
-        f = self.file("p", {**HOOK, "needs": ["input"], "run": "echo begins; sleep 60"})
+        f = self.file("p", {**HOOK, "needs": ["input"], "run": "echo begins; sleep 90"})
         self.serve()
         a, b = self.run_("start", "--file", f, "a"), self.run_("start", "--file", f, "b")
         self.job(a, "working")
@@ -596,7 +596,7 @@ class Test(unittest.TestCase):
         self.until(lambda s: "good" in (self.d / "terms" / tab / "screen").read_text())
 
     def test_the_user_works_in_the_tab_of_the_log(self):
-        id = self.begin(ONLY, TEST, {**ASK, "try": "sleep 60"}, answers=[GOOD])
+        id = self.begin(ONLY, TEST, {**ASK, "try": "sleep 90"}, answers=[GOOD])
         card = self.card(id)["id"]
         opened = [self.run_("log", id), self.run_("try", id)]
         self.run_("stop")
@@ -725,7 +725,7 @@ class Test(unittest.TestCase):
 
     def test_a_cancelled_job_takes_all_with_it(self):
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
-        id = self.begin({**self.CALL, "else": "last", "next": "last"}, self.LAST, answers=[{"sleep": 30}])
+        id = self.begin({**self.CALL, "else": "last", "next": "last"}, self.LAST, answers=[{"sleep": 90}])
         cwd = self.called(1)[0]["cwd"]
         child = self.until(lambda s: next((j["child"] for j in s["jobs"] if j["child"]), None))
         self.run_("cancel", id)
