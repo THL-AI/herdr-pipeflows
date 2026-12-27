@@ -470,7 +470,7 @@ class Test(unittest.TestCase):
         self.assertEqual(self.state()["cards"], [], "it went away by itself")
         n = json.loads(self.run_("numbers", "--file", j["file"], "--job", id, "--json"))
         self.assertGreater(n["steps"][0]["waited"], 0.5, "that time is not work")
-        self.assertLess(n["steps"][0]["seconds"], 3)
+        self.assertLessEqual(n["steps"][0]["seconds"] + n["steps"][0]["waited"], n["seconds"], "that time is counted twice")
 
     def test_an_agent_that_is_silent_for_long(self):
         self.settings(silentMinutes=0.03)
