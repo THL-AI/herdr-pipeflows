@@ -291,6 +291,32 @@ pub fn make(o: &Start) -> Result<Job, String> {
     Ok(job)
 }
 
+/// The name of a pipeline that listens to a hook, and its new job or why it cannot start.
+pub type Listener = (String, Result<Job, String>);
+
+/// What each pipeline that listens to this hook makes of it. `pipeflows hook` says it at once,
+/// and the service begins them.
+pub fn pulled(
+    hook: &str,
+    repo: &Path,
+    with: &BTreeMap<String, String>,
+    title: &str,
+    by: By,
+) -> Result<Vec<Listener>, String> {
+    let files = folders::listeners(repo, hook)?;
+    let made = files.iter().map(|file| {
+        let start = Start {
+            file: &file.to_string_lossy(),
+            set: with.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+            title,
+            by,
+            ..Start::default()
+        };
+        (pipeline::name(file), make(&start))
+    });
+    Ok(made.collect())
+}
+
 /// The job that a step calls. It works in the copy of its caller.
 pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let step = &caller.steps[caller.at];

@@ -47,7 +47,7 @@ What is printed is for people and may change, except where this table says what 
 | `serve` | Is the service. Only one runs in a data folder; a second one ends with 1 | |
 | `wake` | Starts the service, or starts it again | |
 | `start --file F [--from STEP] [--set NAME=TEXT]... [TEXT]` | Begins a job. `TEXT` is the first input. With `--from` it enters at that step, and `TEXT` stands for what the steps before would have given | the id of the job |
-| `hook NAME [--repo FOLDER] [--set NAME=TEXT]... [--title T]` | Pulls a hook in the project of the folder, by default the current one | |
+| `hook NAME [--repo FOLDER] [--set NAME=TEXT]... [--title T]` | Pulls a hook in the project of the folder, by default the current one. Ends with 1 when pipelines listen to it but none of them can start, and says for each what it needs; the feed tells it too. When nothing listens, that is no failure | |
 | `answer JOB CARD CHOICE [NOTE]` | Answers a card | |
 | `cancel JOB` | Ends a job, with all that it calls | |
 | `stop`, `continue` | Halts all work on this computer, and lets it go on | |

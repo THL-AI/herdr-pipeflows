@@ -3,9 +3,9 @@
 
 use crate::command::as_text;
 use crate::herdr::{self, Trouble};
-use crate::job::{self, Job, now};
+use crate::job::{self, By, Job, now};
 use crate::json::{self, list, pairs, text};
-use crate::{folders, pipeline, state, tab, timers};
+use crate::{folders, state, tab, timers};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -60,21 +60,33 @@ pub struct Hook<'a> {
     pub title: &'a str,
 }
 
-/// `pipeflows hook`. Agents and commands of a job may pull one too.
+/// `pipeflows hook`. Agents and commands of a job may pull one too. It fails when pipelines listen and none of them can start.
 pub fn hook(o: &Hook) -> Result<String, String> {
     let repo = folders::repo_around(Path::new(o.repo))?;
-    let files = folders::listeners(&repo, o.name)?;
-    let with: BTreeMap<&str, &str> = o.set.iter().copied().collect();
+    let with = o.set.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    let with: BTreeMap<String, String> = with.collect();
+    let listeners = job::pulled(o.name, &repo, &with, o.title, By::Hook)?;
     let job = std::env::var("PIPEFLOWS_JOB").unwrap_or_default();
+    // Also when none can start, as the service tells it in the feed.
     send(
         &json!({"cmd": "hook", "hook": o.name, "repo": repo, "with": with, "title": o.title, "job": job}),
     )?;
-    let names: Vec<String> = files.iter().map(|f| pipeline::name(f)).collect();
-    let names = match names.is_empty() {
+    let (mut starting, mut others) = (vec![], vec![]);
+    for (name, made) in listeners {
+        match made {
+            Ok(_) => starting.push(name),
+            Err(why) => others.push(format!("{name} did not start: {why}")),
+        }
+    }
+    if starting.is_empty() && !others.is_empty() {
+        return Err(others.join("\n"));
+    }
+    let names = match starting.is_empty() {
         true => "nothing".into(),
-        false => names.join(", "),
+        false => starting.join(", "),
     };
-    Ok(format!("Pulled. Listening: {names}"))
+    others.insert(0, format!("Pulled. Listening: {names}"));
+    Ok(others.join("\n"))
 }
 
 /// `pipeflows stop`, `continue` and `parallel`.
