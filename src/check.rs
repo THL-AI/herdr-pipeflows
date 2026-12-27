@@ -1,7 +1,7 @@
 //! `pipeflows check`: what is wrong in a file, or its drawing with some notes.
 
 use crate::json::{self, has, list, pairs, text};
-use crate::{draw, folders, pipeline, timers};
+use crate::{command, draw, folders, pipeline, timers};
 use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -154,10 +154,9 @@ fn unreadable(command: &str) -> Option<String> {
 }
 
 fn is_installed(program: &str) -> bool {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut folders: Vec<_> = std::env::split_paths(&path).collect();
-    folders.extend(std::env::home_dir().map(|h| h.join(".local/bin")));
-    folders.iter().any(|folder| {
+    // As `command::program` has it.
+    let path = command::path(&[]).unwrap_or_else(|_| command::own_path());
+    std::env::split_paths(&path).any(|folder| {
         let file = folder.join(program).metadata();
         file.is_ok_and(|f| f.is_file() && f.permissions().mode() & 0o111 != 0)
     })
