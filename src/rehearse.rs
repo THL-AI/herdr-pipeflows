@@ -76,6 +76,8 @@ struct Case {
     folder: PathBuf,
     file: PathBuf,
     results: BTreeMap<String, String>,
+    /// Name of a result -> id of the step that gave it. What was given by hand to another step has none.
+    givers: BTreeMap<String, String>,
 }
 
 impl Case {
@@ -93,11 +95,13 @@ impl Case {
             folder,
             file: text(&kept, "file").into(),
             results: serde_json::from_value(kept["results"].clone()).unwrap_or_default(),
+            givers: serde_json::from_value(kept["givers"].clone()).unwrap_or_default(),
         })
     }
 
     fn save(&self) -> Result<(), String> {
-        let kept = json!({"file": self.file.display().to_string(), "results": self.results});
+        let file = self.file.display().to_string();
+        let kept = json!({"file": file, "results": self.results, "givers": self.givers});
         let file = self.folder.join("case.json");
         fs::write(&file, kept.to_string()).map_err(wrong(&file))
     }
@@ -305,11 +309,11 @@ pub fn new(file: &Path, case: &str) -> Result<String, String> {
     }
 
     let shown = folder.display().to_string();
-    let results = BTreeMap::new();
     Case {
         folder,
         file,
-        results,
+        results: BTreeMap::new(),
+        givers: BTreeMap::new(),
     }
     .save()?;
     Ok(shown)
@@ -330,6 +334,7 @@ pub fn step(folder: &Path, id: &str, given: &[&str]) -> Result<String, String> {
             return Err(format!("{g}: it must be NAME=TEXT with one of {names}"));
         };
         case.results.insert(name.into(), value.into());
+        case.givers.remove(name);
         told.push(name);
     }
 
@@ -345,7 +350,7 @@ pub fn step(folder: &Path, id: &str, given: &[&str]) -> Result<String, String> {
         if has(&steps[i], "run") {
             with_command(&mut case, steps, i)?
         } else {
-            without_command(steps, i, &told)?
+            without_command(&mut case, steps, i, &told)?
         }
     } else {
         let ids: Vec<&str> = steps.iter().map(|s| text(s, "id")).collect();
@@ -446,12 +451,20 @@ fn beside(case: &Case, p: &Value, entry: &Value) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
-fn without_command(steps: &[Value], i: usize, told: &[&str]) -> Result<Vec<String>, String> {
+fn without_command(
+    case: &mut Case,
+    steps: &[Value],
+    i: usize,
+    told: &[&str],
+) -> Result<Vec<String>, String> {
     let s = &steps[i];
-    if let Some(gives) = s["gives"].as_str().filter(|g| !told.contains(g)) {
-        return Err(format!(
-            "This step has no command. Say what it gave: {gives}=TEXT"
-        ));
+    if let Some(gives) = s["gives"].as_str() {
+        if !told.contains(&gives) {
+            return Err(format!(
+                "This step has no command. Say what it gave: {gives}=TEXT"
+            ));
+        }
+        case.givers.insert(gives.into(), text(s, "id").into());
     }
     let next = match s["kind"] == "route" {
         true => "The way it takes is up to you".into(),
@@ -483,6 +496,7 @@ fn with_command(case: &mut Case, steps: &[Value], i: usize) -> Result<Vec<String
     };
     if let Some(gives) = s["gives"].as_str() {
         case.results.insert(gives.into(), result);
+        case.givers.insert(gives.into(), text(s, "id").into());
     }
     out.push(format!("-- {}", goes_on(steps, i, &way)));
     Ok(out)
@@ -504,11 +518,11 @@ fn goes_back(case: &mut Case, steps: &[Value], i: usize) -> Vec<String> {
     let back = &steps[i]["back"];
     let to = steps[..i].iter().position(|s| s["id"] == back["to"]);
     let to = to.unwrap_or(0); // there is one, as the file is valid
-    let mut gone = vec![];
-    for name in steps[to + 1..=i].iter().filter_map(|s| s["gives"].as_str()) {
-        if case.results.remove(name).is_some() {
-            gone.push(name);
-        }
+    let mut gone: Vec<String> = case.results.keys().cloned().collect();
+    gone.retain(|name| !pipeline::stays(steps, to, name, case.givers.get(name)));
+    for name in &gone {
+        case.results.remove(name);
+        case.givers.remove(name);
     }
     let (title, max) = (text(&steps[to], "title"), &back["max"]);
     vec![

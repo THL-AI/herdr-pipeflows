@@ -361,6 +361,43 @@ fn going_back_drops_the_results_in_between() {
 }
 
 #[test]
+fn going_back_keeps_what_no_step_in_between_gave() {
+    let shop = Shop::new("left-out");
+    let to = json!({"big": "s3", "small": "s4"});
+    shop.write(
+        &[
+            json!({"kind": "agent", "do": "x", "gives": "change"}),
+            json!({"kind": "route", "needs": ["change"], "run": "echo small", "to": to}),
+            json!({"needs": ["change"], "gives": "change", "run": "echo more", "next": "s4"}),
+            json!({"needs": ["change"], "run": "echo \"<$IN_CHANGE>\"; false", "back": {"to": "s2", "max": 2}}),
+        ],
+        json!({}),
+    );
+    let d = shop.case("normal");
+    let givers = || {
+        let kept = fs::read_to_string(d.join("case.json")).unwrap();
+        serde_json::from_str::<Value>(&kept).unwrap()["givers"].clone()
+    };
+    shop.step(&d, "s1", &["change=by hand"]);
+    assert_eq!(givers()["change"], "s1");
+    has(&shop.step(&d, "s2", &[]), &["goes on to: Step 4"]);
+    for _ in 0..2 {
+        let out = shop.step(&d, "s4", &[]);
+        has(
+            &out,
+            &["<by hand>", "goes back to: Step 2", "nothing to drop"],
+        );
+    }
+
+    // Now the step in between has run, and what it gave goes.
+    shop.step(&d, "s3", &[]);
+    assert_eq!(givers()["change"], "s3");
+    let out = shop.step(&d, "s4", &[]);
+    has(&out, &["more>", "dropped, to be made again: change"]);
+    has(&shop.step(&d, "s4", &[]), &["<>"]);
+}
+
+#[test]
 fn what_a_command_leaves_running_is_ended() {
     let shop = Shop::new("leftover");
     shop.write(&[run("sleep 60 & echo \"pid $!\"")], json!({}));
