@@ -29,8 +29,8 @@ pub fn work(id: &str) -> PathBuf {
     home().join("work").join(id)
 }
 
-/// The file with each `setup` that the copy has had.
-pub fn setups(id: &str) -> PathBuf {
+/// What is known of the copy: `base`, the commit where it began, and `setups`, each `setup` that it has had.
+pub fn made(id: &str) -> PathBuf {
     home().join("work").join(format!("{id}.json"))
 }
 

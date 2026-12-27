@@ -20,17 +20,18 @@ const GIT_MINUTES: f64 = 10.0;
 /// Makes the copy when there is none yet, and does each `setup` of the job that it has not had.
 pub fn prepare(task: &Task) -> Result<(), Broken> {
     // The file is there only when git has finished the copy. One that was cut short is made anew.
-    let file = folders::setups(&task.root);
-    let mut had = json::read_or(&file, json!([])).map_err(Broken::Error)?;
+    let file = folders::made(&task.root);
+    let mut made = json::read_or(&file, json!({})).map_err(Broken::Error)?;
     if !file.exists() || !task.work.exists() {
         // A mark without its copy goes first: what is made now may be cut short too.
         gone(fs::remove_file(&file))?;
         make(task)?;
-        had = json!([]);
-        json::write(&file, &had).map_err(Broken::Error)?;
+        let base = git(&task.work, &["rev-parse", "HEAD"])?;
+        made = json!({"base": base, "setups": []});
+        json::write(&file, &made).map_err(Broken::Error)?;
     }
     for setup in &task.setups {
-        let had = had.as_array_mut().expect("we wrote a list");
+        let had = made["setups"].as_array_mut().expect("we wrote a list");
         if had.contains(setup) {
             continue;
         }
@@ -42,7 +43,7 @@ pub fn prepare(task: &Task) -> Result<(), Broken> {
             task.must("setup: the command", command, task.minutes)?;
         }
         had.push(setup.clone());
-        json::write(&file, &json!(had)).map_err(Broken::Error)?;
+        json::write(&file, &made).map_err(Broken::Error)?;
     }
     Ok(())
 }
@@ -214,6 +215,14 @@ fn find(folder: &Path, pattern: &str) -> Vec<PathBuf> {
     found
 }
 
+/// How much was changed in the copy since it began, in the words of git and not in those of an agent. None: git cannot say it.
+pub fn changed(id: &str) -> Option<String> {
+    let made = json::read(&folders::made(id)).ok()?;
+    let diff = ["diff", "--shortstat", json::text(&made, "base")];
+    let out = git(&folders::work(id), &diff).ok()?;
+    Some(out.trim().into())
+}
+
 /// Removes the copy of a job that is over, but not what would be lost with it. Returns what the user has to know of what stays.
 pub fn remove(id: &str, repo: &Path) -> Vec<String> {
     let mut stays = vec![];
@@ -275,7 +284,7 @@ fn is_kept(id: &str, repo: &Path) -> bool {
         return true;
     }
     // Last, as a copy without this mark is taken for one that was cut short, and is made anew.
-    let _ = fs::remove_file(folders::setups(id));
+    let _ = fs::remove_file(folders::made(id));
     false
 }
 

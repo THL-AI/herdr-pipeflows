@@ -22,6 +22,9 @@ const ABOUT: &str = "\
 2 to 4 sentences for the user, who has forgotten this job: what is wrong or wanted, who notices it, and what they asked for or ruled out. Not what you did.
 ";
 
+const TALK: &str = "\
+This step is a conversation with the user, in this tab. Begin it now. When you have both agreed on the result, show it and ask whether to hand it in. Hand it in only after a yes; that yes also approves it.";
+
 /// The command that agents are told.
 pub fn command() -> String {
     let own = || folders::home().join("pipeflows").display().to_string();
@@ -97,6 +100,9 @@ pub fn work(job: &Job, knows_work: bool, knows_about: bool) -> String {
         ));
     }
     if knows_work && !news.is_empty() {
+        if job.is_talk() {
+            news.push(TALK.into());
+        }
         news.push(hand_in);
         return news.join("\n\n");
     }
@@ -136,6 +142,11 @@ pub fn work(job: &Job, knows_work: bool, knows_about: bool) -> String {
             parts.push(format!("# {title}\n\n{text}"));
         }
     }
-    parts.push(format!("# How to end\n\n{}\n\n{hand_in}", plan(job)));
+    let how = if job.is_talk() {
+        TALK.into()
+    } else {
+        plan(job)
+    };
+    parts.push(format!("# How to end\n\n{how}\n\n{hand_in}"));
     parts.join("\n\n")
 }
