@@ -2565,6 +2565,146 @@ fn what_herdr_refuses_while_an_agent_is_watched_is_shown() {
     }
 }
 
+/// A service whose Herdr does what it is asked, but hangs before it says so, while there is a file `hang-send` and so on.
+/// Then there is a file `hangs-send`. All that it was asked is in the file `asked`.
+fn serve_with_late_herdr(d: &Path, answers: Value, settings: &str) -> Service {
+    make_fakes(d, answers);
+    fs::write(d.join("home/settings.json"), settings).unwrap();
+    let hc = fs::read_to_string(d.join("hc")).unwrap();
+    let hang = r#"
+open(d.parent / 'asked', 'a').write(a[0] + '\n')
+def hang():
+    while (d.parent / f'hang-{a[0]}').exists(): (d.parent / f'hangs-{a[0]}').touch(); time.sleep(0.05)
+import atexit; atexit.register(hang)
+lost = "#;
+    let late = hc.replacen("\nlost = ", hang, 1);
+    assert_ne!(hc, late);
+    fs::write(d.join("hc"), late).unwrap();
+    serve_fakes(d, &[])
+}
+
+/// The job is halted long before the call to Herdr would give up. Longer than two seconds, as a busy computer is slow.
+#[track_caller]
+fn is_soon(d: &Path, id: &str, status: &str) {
+    let began = Instant::now();
+    job(d, id, status);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(8), "{status} after {took:?}");
+}
+
+fn was_interrupted(d: &Path) -> bool {
+    let asked = fs::read_to_string(d.join("asked")).unwrap();
+    asked.lines().any(|what| what == "interrupt")
+}
+
+/// The text has arrived, but only Herdr knows it. `is_first`: it is the work of the run, and not a reminder.
+fn halt_while_a_send_hangs(is_first: bool, halt: &str, status: &str) {
+    let d = folder(&format!("herdr-send-{is_first}-{halt}"));
+    let _agents = Agents(&d);
+    let before = if is_first {
+        json!({"outcome": "ask"})
+    } else {
+        json!({"forget": 1})
+    };
+    let goes_on = json!({"sleep": 4, "sh": "touch \"$FAKE/went-on\""});
+    fs::write(d.join("hang-send"), "").unwrap();
+    // The service looks for a result every half second. The first message must not become a reminder until then.
+    let quiet = if is_first { 5.0 } else { 0.3 };
+    let settings = json!({"pollSeconds": 0.03, "quietSeconds": quiet}).to_string();
+    let _service = serve_with_late_herdr(&d, json!([before, goes_on, {}]), &settings);
+    let id = start_agent(&d, &["it"]);
+    if is_first {
+        job(&d, &id, "waiting");
+        assert_eq!(run(&d, &["answer", &id, "1", "reply", "yes"]).0, 0);
+    }
+    is_told(&d, 2);
+    assert!(d.join("hangs-send").exists() && !was_interrupted(&d));
+
+    let args = if halt == "stop" {
+        vec!["stop"]
+    } else {
+        vec![halt, &id]
+    };
+    assert_eq!(run(&d, &args).0, 0);
+    is_soon(&d, &id, status);
+    assert!(was_interrupted(&d));
+    if halt == "stop" {
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(!d.join("went-on").exists(), "it worked on");
+        assert!(is_alive(&agents(&d)[0]), "it stays in its tab");
+        fs::remove_file(d.join("hang-send")).unwrap();
+        assert_eq!(run(&d, &["continue"]).0, 0);
+        job(&d, &id, "done");
+        assert_eq!((told(&d).len(), agents(&d).len()), (3, 1));
+    }
+}
+
+#[test]
+fn a_cancel_while_herdr_hangs_with_the_first_message() {
+    halt_while_a_send_hangs(true, "cancel", "cancelled");
+}
+
+#[test]
+fn a_cancel_while_herdr_hangs_with_a_reminder() {
+    halt_while_a_send_hangs(false, "cancel", "cancelled");
+}
+
+#[test]
+fn a_stop_while_herdr_hangs_with_the_first_message() {
+    halt_while_a_send_hangs(true, "stop", "stopped");
+}
+
+#[test]
+fn a_stop_while_herdr_hangs_with_a_reminder() {
+    halt_while_a_send_hangs(false, "stop", "stopped");
+}
+
+#[test]
+fn a_cancel_while_herdr_hangs_with_a_look_or_a_new_tab() {
+    for what in ["get", "read", "run"] {
+        let d = folder(&format!("herdr-hangs-{what}"));
+        let _agents = Agents(&d);
+        fs::write(d.join(format!("hang-{what}")), "").unwrap();
+        let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 0.1}"#;
+        let _service = serve_with_late_herdr(&d, json!([{"forget": 1}]), settings);
+        let id = start_agent(&d, &["it"]);
+        until("Herdr hangs", || {
+            d.join(format!("hangs-{what}")).exists().then_some(())
+        });
+        assert_eq!(run(&d, &["cancel", &id]).0, 0);
+        is_soon(&d, &id, "cancelled");
+        assert!(!is_alive(&agents(&d)[0]), "{what}");
+    }
+}
+
+/// When only the service ends, nobody interrupts the agent, and the next service gives it its work.
+#[test]
+fn a_service_that_ends_while_herdr_hangs_with_the_first_message() {
+    let d = folder("herdr-send-end");
+    let _agents = Agents(&d);
+    fs::write(d.join("hang-send"), "").unwrap();
+    let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 5}"#;
+    let answers = json!([{"outcome": "ask"}, {"sleep": 1, "forget": 1}, {}]);
+    let mut service = serve_with_late_herdr(&d, answers, settings);
+    let id = start_agent(&d, &["it"]);
+    job(&d, &id, "waiting");
+    assert_eq!(run(&d, &["answer", &id, "1", "reply", "yes"]).0, 0);
+    is_told(&d, 2);
+    let began = Instant::now();
+    service.end("-TERM");
+    assert!(began.elapsed() < Duration::from_secs(8));
+    assert!(!was_interrupted(&d));
+
+    fs::remove_file(d.join("hang-send")).unwrap();
+    let _service = serve_fakes(&d, &[]);
+    job(&d, &id, "done");
+    let calls = told(&d);
+    assert_eq!((calls.len(), agents(&d).len()), (3, 1));
+    let prompt = calls[2]["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with("The user answered:\n\nyes"), "{prompt}");
+    assert!(!was_interrupted(&d));
+}
+
 #[test]
 fn a_big_tmpdir_holds_up_nothing() {
     let d = folder("big");
