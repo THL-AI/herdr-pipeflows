@@ -99,8 +99,11 @@ pub fn serve() -> Result<String, String> {
     let lock = File::create(home.join("lock")).map_err(|e| format!("cannot make the lock: {e}"))?;
     lock.try_lock()
         .map_err(|e| format!("a service runs in {} already ({e})", home.display()))?;
-    let mut service = Service::load()?;
     end_by_signals();
+    if cfg!(target_os = "macos") {
+        command::learn_path(&ENDING); // before the first command runs
+    }
+    let mut service = Service::load()?;
     // Beside the work, as it may read a lot. It ends with the service.
     std::thread::spawn(|| {
         loop {
