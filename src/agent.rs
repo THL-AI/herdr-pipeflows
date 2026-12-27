@@ -159,11 +159,9 @@ impl Agent {
         let resumes = is_claude && !is_fresh && is_kept(&old.session);
         let message = self.message(resumes)?;
         let tmp = folders::tmp(&self.job.root).display().to_string();
-        let mut argv = vec![
-            "env".into(),
-            format!("TMPDIR={tmp}"),
-            format!("CLAUDE_CODE_TMPDIR={tmp}"),
-        ];
+        let mut argv = vec!["env".into(), format!("CLAUDE_CODE_TMPDIR={tmp}")];
+        let variables = self.task.variables().into_iter();
+        argv.extend(variables.map(|(name, value)| format!("{name}={value}")));
         let mut session = String::new();
         if is_claude {
             session = if resumes { old.session } else { new_session()? };

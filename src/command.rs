@@ -309,12 +309,20 @@ impl Task {
         Ok(answer(&self.step, code, &output))
     }
 
+    /// The variables that every step of a job gets, whether a command or an agent does it.
+    pub fn variables(&self) -> [(&'static str, String); 2] {
+        [
+            ("TMPDIR", folders::tmp(&self.root).display().to_string()),
+            // By this `pipeflows hook` knows who pulls.
+            ("PIPEFLOWS_JOB", self.id.clone()),
+        ]
+    }
+
     /// Gives a command what all commands of a job find around them, and the folder where it works.
     pub fn at(&self, folder: &Path, mut command: Command) -> Command {
         command
             .current_dir(folder)
-            .env("TMPDIR", folders::tmp(&self.root))
-            .env("PIPEFLOWS_JOB", &self.id)
+            .envs(self.variables())
             .stdin(Stdio::null())
             .process_group(0);
         command
