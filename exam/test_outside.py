@@ -422,6 +422,14 @@ class Test(unittest.TestCase):
         self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["limit", "done"])
         self.assertTrue(self.calls()[1]["same"])
 
+    def test_the_limit_lasts_its_minutes(self):
+        self.settings(limitMinutes=1)
+        id = self.begin(ONLY, answers=[{"limit": 1}])
+        away = self.until(lambda s: s["until"]) - time.time()
+        self.assertGreater(away, 45)
+        self.assertLessEqual(away, 60)
+        self.job(id, "queued")
+
     def test_who_does_a_step(self):
         """The agent of the pipeline, that of a step, another program, and the MCP servers."""
         other = str(self.d / "other-agent")
