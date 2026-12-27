@@ -4,7 +4,7 @@ use super::Service;
 use crate::job::{By, Job, now};
 use crate::json::{has, text};
 use crate::timers::Switch;
-use crate::{command, folders, job, json, pipeline, timers};
+use crate::{command, job, json, timers};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -93,25 +93,17 @@ impl Service {
                 self.add_event(None, &format!("hook {hook}"), &project, text, level);
             }
         };
-        let files = match folders::listeners(Path::new(repo), hook) {
-            Ok(files) => files,
+        let listeners = match job::pulled(hook, Path::new(repo), with, title, by) {
+            Ok(listeners) => listeners,
             Err(why) => return say(&format!("The hook {hook} started nothing: {why}"), "back"),
         };
-        if files.is_empty() {
+        if listeners.is_empty() {
             let level = if by == By::Timer { "back" } else { "plain" };
             say(&format!("The hook {hook}: nothing listens to it"), level);
         }
         let mut jobs = vec![];
-        for file in files {
-            let name = pipeline::name(&file);
-            let start = job::Start {
-                file: &file.to_string_lossy(),
-                set: with.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
-                title,
-                by,
-                ..job::Start::default()
-            };
-            match job::make(&start) {
+        for (name, made) in listeners {
+            match made {
                 Ok(mut made) => {
                     made.pulled_by = job.map(|j| j.root.clone());
                     say(&format!("The hook {hook} starts {name}"), "plain");

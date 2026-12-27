@@ -215,11 +215,27 @@ class Test(unittest.TestCase):
     def test_a_hook_with_an_empty_input_starts_nothing(self):
         self.file("part", HOOK, inputs={"n": "x"})
         self.serve()
-        self.run_("hook", "part", "--set", "n= ")
+        self.assertIn("part did not start: it needs n", self.run_("hook", "part", "--set", "n= ", code=1))
         s = self.until(lambda s: s if any("did not start part" in e["text"] and e["level"] == "back" for e in s["feed"]) else None)
         self.assertEqual(s["jobs"], [])
         self.run_("hook", "part", "--set", "n=8")
         self.until(lambda s: [j["status"] for j in s["jobs"]] == ["done"])
+
+    def test_a_hook_says_at_once_what_cannot_start(self):
+        self.file("part", HOOK, inputs={"n": "x"}, hook="made")
+        self.file("other", HOOK, inputs={"n": "x", "more": "y"}, hook="made")
+        why = self.run_("hook", "made", "--set", "record=8", code=1)  # a wrong key
+        self.assertIn("part did not start: it needs n\n", why)
+        self.assertIn("other did not start: it needs n, more\n", why)
+        said = self.run_("hook", "made", "--set", "n=8").splitlines()  # one starts beside one that does not
+        self.assertEqual([l for l in said if "Listening:" in l], ["Pulled. Listening: part"])
+        self.assertIn("other did not start: it needs more", said)
+        self.assertIn("Listening: nothing", self.run_("hook", "nobody", "--set", "n=8"))
+        self.serve()
+        s = self.until(lambda s: s if [j["status"] for j in s["jobs"]] == ["done"] else None)
+        self.assertEqual(s["jobs"][0]["pipeline"], "part")
+        told = [e["text"] for e in s["feed"] if "did not start" in e["text"]]
+        self.assertEqual((sum("did not start part" in t for t in told), sum("did not start other" in t for t in told)), (1, 2))
 
     def test_timers(self):
         f = self.file("part", {**HOOK, "run": "echo \"$IN_N\"; exit 1", "else": "end"}, inputs={"n": "x"})
