@@ -152,6 +152,12 @@ class Test(unittest.TestCase):
         self.assertEqual(json.loads(self.run_("unseen", "--file", p["file"])), {"base": "origin/main", "branch": "main", "commits": 0, "files": 1})
         self.assertIsNone(json.loads(self.run_("numbers", "--file", p["file"], "--json"))["usd"])
 
+    def test_an_idle_service_shows_that_it_runs(self):
+        self.serve()
+        time.sleep(2)  # what changes at its start is written by then
+        before = self.until(lambda s: s.get("time"))
+        self.until(lambda s: s["time"] > before, 24)
+
     def test_what_is_wrong_is_refused(self):
         f = self.file("p", ONLY)
         for args, code in ((["start", "--file", f], 1), (["start", "--file", f, "--set", "nope=1"], 1), (["start", "--file", f, "--from", "nope", "x"], 1), (["cancel", "nope"], 1), (["answer", "nope", "1", "yes"], 1),
@@ -647,6 +653,15 @@ class Test(unittest.TestCase):
         self.job(self.begin(self.CALL, self.LAST, answers=[{}]), "done")
         prompt = self.calls()[0]["prompt"]
         self.assertEqual(("SECOND" in prompt, "FIRST" in prompt), (True, False), "without `gives` it is the result of the last step")
+
+    def test_agents_of_a_called_pipeline_get_the_tmpdir_of_the_job(self):
+        make = lambda name: {"sh": f"mktemp -d \"$TMPDIR/x.XXXXXX\" > \"$FAKE/{name}\""}  # on a Mac `mktemp -d` alone does not look at TMPDIR
+        self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
+        self.job(self.begin(ONLY, self.CALL, answers=[make("tmp-a"), make("tmp-b")]), "done")
+        a, b = [(self.d / name).read_text().strip() for name in ("tmp-a", "tmp-b")]
+        self.assertTrue(a and b, "each agent could make a folder there")
+        self.assertEqual(Path(a).parent, Path(b).parent)
+        self.assertEqual([Path(x).exists() for x in (a, b)], [False, False], "they go with the job")
 
     def test_a_restart_inside_a_called_pipeline(self):
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
