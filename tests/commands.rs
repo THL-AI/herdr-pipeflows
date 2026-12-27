@@ -141,6 +141,64 @@ fn an_agent_is_looked_for_where_commands_find_it() {
 }
 
 #[test]
+fn a_hook_is_looked_for_in_all_folders_of_the_project() {
+    let d = folder("listeners");
+    let write = |file: &str, text: &str| fs::write(d.join(file), text).unwrap();
+    let check = |file: &str| {
+        let (code, out, err) = run(&d, &["check", file]);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    let with = |name: &str, key: &str, value: Value| {
+        let mut p: Value = serde_json::from_str(&pipeline(name, command("true"))).unwrap();
+        p[key] = value;
+        p.to_string()
+    };
+    let pulls = json!([{"when": "done", "hook": "news"}]);
+    let (ours, private) = ("shop/.pipeflows", "home/private/work");
+    write(&format!("{ours}/p.json"), &with("p", "on", pulls.clone()));
+    write(
+        &format!("{ours}/timers.json"),
+        r#"[{"every": "3h", "hook": "news"}]"#,
+    );
+    let listener = with("listener", "hook", json!("news"));
+    write(&format!("{private}/listener.json"), &listener);
+    write(
+        &format!("{private}/timers.json"),
+        r#"[{"every": "2h", "hook": "p"}]"#,
+    );
+
+    // Without a repo a folder is alone.
+    let out = check(&format!("{private}/listener.json"));
+    assert!(!out.contains("Started by a timer"), "{out}");
+    let repo = json!(d.join("shop")).to_string();
+    write(&format!("{private}/.repo"), &repo);
+
+    // The folder in the repo is not known yet.
+    let out = check(&format!("{ours}/p.json"));
+    assert!(out.contains("The hook news starts: listener\n"), "{out}");
+    let note = "Note: listener will not start, as this hook does not give input";
+    assert!(out.contains(note), "{out}");
+    assert!(out.contains("Started by a timer: every 2 h"), "{out}");
+    let out = check(&format!("{ours}/timers.json"));
+    assert!(out.contains("The hook news starts: listener"), "{out}");
+    assert!(!out.contains("Note:"), "{out}");
+    let out = check(&format!("{private}/listener.json"));
+    assert!(out.contains("Started by a timer: every 3 h"), "{out}");
+
+    let broken = with("listener", "hook", json!("news")).replace("about", "abuot");
+    write(&format!("{private}/listener.json"), &broken);
+    let out = check(&format!("{ours}/timers.json"));
+    let note = "Note: listener will not start, as its file has a mistake: ";
+    assert!(out.contains(note), "{out}");
+
+    // One that belongs to no project hears nothing of it.
+    write("p.json", &with("p", "on", pulls));
+    let out = check("p.json");
+    assert!(out.contains("The hook news starts: nothing yet"), "{out}");
+}
+
+#[test]
 fn a_timer_says_its_hours() {
     let d = folder("hours");
     let check = |timer: Value| {
