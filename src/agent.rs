@@ -15,8 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const AWAY: &str = "Herdr does not answer";
-
 /// What the thread of a run tells the service.
 pub enum News {
     /// The agent is in this tab, or has got its work there.
@@ -54,7 +52,11 @@ pub struct Agent {
     tell: Box<dyn Fn(News) + Send>,
     tab: Tab,
     said: String,
+    /// The last words are not its own but those about a trouble with Herdr.
+    is_trouble: bool,
     need: Option<Need>,
+    /// Why an agent that was started just before the step was stopped could not be ended.
+    lives_on: Option<Trouble>,
     /// When there was last something new.
     changed: Instant,
 }
@@ -93,34 +95,29 @@ impl Agent {
             go,
             tell: Box::new(tell),
             said: String::new(),
+            is_trouble: false,
             need: None,
+            lives_on: None,
             changed: Instant::now(),
         }
     }
 
     pub fn run(mut self) -> News {
-        match self.work() {
-            Err(Broken::Stopped) if self.job.has_its_work(&self.tab) => {
-                if self.halt.load(Ordering::SeqCst) {
-                    News::Over(self.interrupt())
-                } else {
-                    News::Left
-                }
+        let result = self.work();
+        let is_halted = self.halt.load(Ordering::SeqCst);
+        if matches!(result, Err(Broken::Stopped)) && self.job.has_its_work(&self.tab) {
+            if !is_halted {
+                return News::Left;
             }
-            result => News::Over(result.into()),
+            // The agent stays in its tab, where it can go on later.
+            self.lives_on = herdr::interrupt(&self.tab.address).err();
         }
-    }
-
-    /// The agent stays in its tab, where it can go on later.
-    fn interrupt(&self) -> Answer {
-        let mut answer = Answer::from(Err(Broken::Stopped));
-        if !herdr::interrupt(&self.tab.address) {
-            answer.text = format!(
-                "Herdr does not answer, so {} may still be at work",
-                self.title
-            );
+        let mut answer = Answer::from(result);
+        // When only the service ends, the next one starts the step again, in the place of that agent.
+        if let Some(why) = self.lives_on.filter(|_| is_halted) {
+            answer.text = format!("{}, so {} may still be at work", why.words(), self.title);
         }
-        answer
+        News::Over(answer)
     }
 
     fn work(&mut self) -> Result<Answer, Broken> {
@@ -187,7 +184,7 @@ impl Agent {
             .and_then(|address| Ok((self.patient(|| herdr::pid(&address, &argv))?, address)));
         if let Err(Broken::Stopped) = started {
             // It may be at work already, and nobody would know its tab.
-            herdr::close(&[&names.name]);
+            self.lives_on = herdr::close(&[&names.name]).err();
         }
         let (pid, address) = started?;
         herdr::name(names.space, names.title, names.id, self.title.clone());
@@ -234,7 +231,7 @@ impl Agent {
                     self.needs(None);
                     return Ok(answer);
                 }
-                Err(Trouble::Away(_)) => self.is_away(),
+                Err(why @ Trouble::Away(_)) => self.has_trouble(&why),
                 Err(Trouble::Gone) => return Err(Broken::Error("The tab was gone at once".into())),
                 Err(Trouble::Refused(why)) => return Err(Broken::Error(why)),
             }
@@ -284,7 +281,7 @@ impl Agent {
                         "The agent in its tab was gone before it handed in a result".into(),
                     ));
                 }
-                Err(_) => self.is_away(),
+                Err(why) => self.has_trouble(&why),
             }
             self.pause()?;
         }
@@ -294,11 +291,10 @@ impl Agent {
     fn look(&mut self, watch: &mut Watch) -> Result<Option<Answer>, Trouble> {
         let look = herdr::look(&self.tab.address, self.tab.pid)?;
         let turn = *watch.turn.get_or_insert(look.turn);
-        if look.said.is_empty() && self.said == AWAY {
-            self.said.clear();
-            (self.tell)(News::Said(String::new()));
+        let is_about_away = |need: &Need| need.ask.starts_with(herdr::AWAY);
+        if self.need.as_ref().is_some_and(is_about_away) {
+            self.needs(None); // it answers again
         }
-        self.says(&look.said);
         if watch.last.as_ref() != Some(&look) {
             watch.last = Some(look.clone());
             self.changed = Instant::now();
@@ -361,15 +357,24 @@ impl Agent {
             let minutes = settings.step_minutes;
             needs = need("late", format!("{title} has worked for {minutes} minutes"));
         }
+        // Only now, as a trouble with Herdr on the way here stays shown until there is none.
+        if look.said.is_empty() && self.is_trouble {
+            self.said.clear();
+            (self.tell)(News::Said(String::new()));
+        }
+        self.is_trouble = false;
+        self.says(&look.said);
         self.needs(needs);
         Ok(None)
     }
 
-    /// The agent goes on without Herdr's answers, and can hand in too. So this only waits.
-    fn is_away(&mut self) {
-        self.says(AWAY);
+    /// The agent goes on while Herdr is away or refuses something, and can hand in too. So this only waits.
+    fn has_trouble(&mut self, why: &Trouble) {
+        let why = why.words();
+        self.says(&why);
+        self.is_trouble = true;
         if self.changed.elapsed().as_secs_f64() > self.settings.silent_minutes * 60.0 {
-            let ask = format!("Herdr does not answer. {} may still be at work", self.title);
+            let ask = format!("{why}. {} may still be at work", self.title);
             self.needs(Some(Need { kind: "late", ask }));
         }
     }
