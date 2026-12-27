@@ -106,7 +106,9 @@ fn row(
     while let Some(child) = deepest.open_child(jobs) {
         deepest = child;
     }
+    let copy_of = deepest.waits_for_copy_of(jobs);
     let status = match deepest.status {
+        Status::Calling if copy_of.is_some() => Status::Queued,
         Status::Calling => Status::Working, // the called one is about to begin, or has just ended
         Status::InLine => Status::Queued,
         status => status,
@@ -122,7 +124,10 @@ fn row(
             Some(other) if deepest.status == Status::InLine => {
                 format!("waits for {}, in use by {}", deepest.pipeline, other.title)
             }
-            _ => "waits for a free place".into(),
+            _ => match copy_of {
+                Some(other) => format!("waits until the copy of {} is cleared up", other.title),
+                None => "waits for a free place".into(),
+            },
         },
         Status::Working | Status::Calling => run
             .and_then(|r| doing(deepest, r))

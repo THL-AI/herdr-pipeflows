@@ -554,9 +554,10 @@ impl Service {
                 ..job::Start::default()
             };
             match job::make(&start) {
-                Ok(job) => {
+                Ok(mut made) => {
+                    made.pulled_by = job.map(|j| j.root.clone());
                     say(&format!("The hook {hook} starts {name}"), "plain");
-                    jobs.push(job);
+                    jobs.push(made);
                 }
                 Err(why) => {
                     let text = format!("The hook {hook} did not start {name}: {why}");
@@ -759,6 +760,7 @@ impl Service {
             let (id_of_step, title) = (text(&step, "id"), text(&step, "title"));
             match job.child(&self.jobs).cloned() {
                 None if job.is_being_cancelled() => self.finish(&mut job, Status::Cancelled),
+                None if job.waits_for_copy_of(&self.jobs).is_some() => {}
                 None => {
                     let id = job.id_of_child();
                     match job::call(&job, id.clone()) {
@@ -840,6 +842,7 @@ impl Service {
     fn ask(&mut self) {
         let mut asking: Vec<Job> = self.jobs.values().cloned().collect();
         asking.retain(|j| j.status == Status::Queued && j.steps[j.at]["kind"] == "human");
+        asking.retain(|j| j.waits_for_copy_of(&self.jobs).is_none());
         for mut job in asking {
             let step = job.steps[job.at].clone();
             let needs = texts(&step, "needs");
@@ -894,6 +897,9 @@ impl Service {
         let taken = self.running.keys().filter(is_working).count();
         let mut free = (self.settings.max_parallel as usize).saturating_sub(taken);
         for mut job in self.by_age(Status::Queued) {
+            if job.waits_for_copy_of(&self.jobs).is_some() {
+                continue; // it takes no place
+            }
             if !job.is_talk() {
                 if free == 0 {
                     continue;

@@ -459,7 +459,7 @@ fn serve_with_slow_git(d: &Path) -> Service {
         if [ -e "{d}/hang-$it" ]; then
           [ $it != remove ] || rm "${{@: -1}}/a.txt"
           touch "{d}/hangs-$it"
-          sleep 60
+          while [ -e "{d}/hang-$it" ]; do sleep 0.05; done
         fi
         exec {real}"#,
         d = d.display(),
@@ -539,6 +539,112 @@ fn a_git_that_hangs_at_the_end_of_a_job_holds_up_nothing() {
     let j = job(&d, &id, "done");
     assert_eq!(j["results"].as_array().unwrap().len(), 1);
     assert!(!kept(&d, &id));
+}
+
+/// Git lets nobody check out a branch that is still checked out in the copy of another job.
+#[test]
+fn what_a_hook_starts_waits_until_the_copy_of_the_job_before_it_is_cleared_up() {
+    let d = folder("slow-next");
+    make_repo(&d);
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
+    let write = |name: &str, steps: Value, more: Value| {
+        let mut p = json!({"name": name, "about": "x", "input": "x", "steps": steps});
+        for (key, value) in more.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        let file = format!("shop/.pipeflows/{name}.json");
+        fs::write(d.join(file), p.to_string()).unwrap();
+    };
+    let begin = |name: &str| {
+        let file = format!("shop/.pipeflows/{name}.json");
+        let (code, id, err) = run(&d, &["start", "--file", &file, "feat-1"]);
+        assert_eq!(code, 0, "{err}");
+        id.trim().to_string()
+    };
+    let commit = "git checkout -q -b \"$IN_INPUT\"; echo two > a.txt; git commit -qam two";
+    let next = json!({"on": [{"when": "done", "hook": "next", "with": {"input": "input"}}]});
+    write("first", json!([step("a", json!({"run": commit}))]), next);
+    // Whatever its first step is: a command, a question to the user or a call.
+    let run_it = "git checkout -q \"$IN_INPUT\" && cat a.txt";
+    let ask = json!({"id": "ask", "title": "Ask", "kind": "human", "needs": ["input"], "gives": "ask-out", "ask": "Go on?"});
+    let listens = || json!({"hook": "next"});
+    write(
+        "next",
+        json!([step("a", json!({"run": run_it}))]),
+        json!({}),
+    );
+    write("asks", json!([ask]), listens());
+    write("calls", json!([call("other", json!({}))]), listens());
+    write("other", json!([step("a", json!({}))]), json!({}));
+
+    let state = || -> Value {
+        let text = fs::read_to_string(d.join("home/state.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let of = |name: &str| {
+        let state = state();
+        let mut jobs = state["jobs"].as_array().unwrap().iter();
+        jobs.find(|j| j["pipeline"] == name && j["title"] == "feat-1")
+            .cloned()
+    };
+    let all_wait = || {
+        for name in ["next", "asks", "calls"] {
+            let j = of(name).unwrap();
+            let expected = (
+                &json!("queued"),
+                &json!("waits until the copy of feat-1 is cleared up"),
+            );
+            assert_eq!((&j["status"], &j["note"]), expected, "{name}");
+            assert_eq!(j["children"], json!({}), "{name}");
+        }
+        assert_eq!(state()["cards"], json!([]));
+    };
+
+    fs::write(d.join("hang-remove"), "").unwrap();
+    // Hooks are only for the projects that it knows.
+    let (code, _, err) = run(&d, &["check", "shop/.pipeflows/first.json"]);
+    assert_eq!(code, 0, "{err}");
+    let mut service = serve_with_slow_git(&d);
+    let first = begin("first");
+    until("git hangs", || {
+        d.join("hangs-remove").exists().then_some(())
+    });
+    is_awake(&d);
+    all_wait();
+    // They take no place, and nobody else waits.
+    write(
+        "free",
+        json!([step("a", json!({"run": "touch ../free"}))]),
+        json!({}),
+    );
+    begin("free");
+    until("another job runs", || {
+        d.join("home/work/free").exists().then_some(())
+    });
+    all_wait();
+
+    // The next service knows it too.
+    ends_in_time(&mut service);
+    fs::remove_file(d.join("hangs-remove")).unwrap();
+    let _service = serve_with_slow_git(&d);
+    is_awake(&d);
+    std::thread::sleep(Duration::from_secs(1));
+    all_wait();
+    assert_eq!(
+        job(&d, &first, "working")["note"],
+        "clears up its copy of the project"
+    );
+
+    fs::remove_file(d.join("hang-remove")).unwrap();
+    job(&d, &first, "done");
+    for (name, status) in [("next", "done"), ("asks", "waiting"), ("calls", "done")] {
+        let j = until(&format!("{name} is {status}"), || {
+            of(name).filter(|j| j["status"] == status)
+        });
+        if name == "next" {
+            assert_eq!(printed(&d, j["id"].as_str().unwrap(), "001-a"), "two\n");
+        }
+    }
 }
 
 #[test]

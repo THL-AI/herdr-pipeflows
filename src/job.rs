@@ -63,6 +63,9 @@ pub struct Job {
     /// A command or an agent of it has pulled a hook.
     #[serde(default)]
     pub has_pulled: bool,
+    /// The job that the user started, when it or one that it called has pulled the hook that started this one.
+    #[serde(default)]
+    pub pulled_by: Option<String>,
     /// Id of a step -> id of the job that it called.
     pub children: BTreeMap<String, String>,
     pub status: Status,
@@ -349,6 +352,7 @@ fn new(
         parent: None,
         by: By::User,
         has_pulled: false,
+        pulled_by: None,
         children: BTreeMap::new(),
         status: Status::Queued,
         at: 0,
@@ -406,6 +410,13 @@ impl Job {
     /// The job that this one, which is in line, waits for.
     pub fn is_after<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
         jobs.values().find(|j| j.file == self.file && j.has_place())
+    }
+
+    /// The job that has pulled its hook, while git clears up the copy of that one. No step begins until then, as git
+    /// lets nobody else check out the branch that is checked out there.
+    pub fn waits_for_copy_of<'a>(&self, jobs: &'a BTreeMap<String, Job>) -> Option<&'a Job> {
+        let by = jobs.get(&self.root)?.pulled_by.as_ref()?;
+        jobs.get(by).filter(|j| j.is_clearing)
     }
 
     /// When its work began, without the time in line.
