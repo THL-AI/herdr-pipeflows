@@ -5,7 +5,7 @@ use crate::job::{Job, Outcome, clip};
 use crate::json::{pairs, text, texts};
 use crate::{copy, folders};
 use regex_lite::Regex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::env::JoinPathsError;
 use std::ffi::OsString;
@@ -279,8 +279,8 @@ impl Task {
     }
 }
 
-/// Runs a command to its end, or until `stop` is set or its time is over.
-fn wait(mut command: Command, log: File, minutes: f64, stop: &AtomicBool) -> io::Result<End> {
+/// Runs a command to its end, for so many minutes at most, or until `stop` is set. Its output goes to the end of `log`.
+pub fn wait(mut command: Command, log: File, minutes: f64, stop: &AtomicBool) -> io::Result<End> {
     let mut started = Started::new(&mut command, log)?;
     let began = Instant::now();
     loop {
@@ -296,48 +296,7 @@ fn wait(mut command: Command, log: File, minutes: f64, stop: &AtomicBool) -> io:
     }
 }
 
-/// Runs the `ended` commands of a job that is over, one after the other, and says what came of each with its level in the feed.
-/// None: it was stopped before they were through.
-pub fn ended(job: &Job, stop: &AtomicBool) -> Option<Vec<(String, &'static str)>> {
-    let mut out = vec![];
-    for e in job.on.iter().filter(|e| e["when"] == "ended") {
-        let title = text(e, "title");
-        out.push(match beside(job, e, stop) {
-            Ok(()) => (format!("{title}: done"), "plain"),
-            Err(Broken::Stopped) => return None,
-            Err(Broken::Late(why) | Broken::Error(why)) => {
-                (format!("{title}: failed. {why}"), "back")
-            }
-        });
-    }
-    Some(out)
-}
-
-/// Runs a command of `on` in the folder of the user, for at most a minute.
-fn beside(job: &Job, entry: &Value, stop: &AtomicBool) -> Result<(), Broken> {
-    let mut command = bash(entry, &job.results);
-    command
-        .current_dir(&job.repo)
-        .env("EVENT_TEXT", json!(job.status).as_str().unwrap_or(""))
-        .env("EVENT_PIPELINE", &job.pipeline);
-    // Not in `logs`, where others look for what the steps printed.
-    let folder = folders::home().join("beside");
-    fs::create_dir_all(&folder)?;
-    let file = folder.join(format!("{}.log", job.id));
-    let end = wait(command, File::create(&file)?, 1.0, stop)?;
-    let output = read_ends(&file, 0)?;
-    fs::remove_file(&file)?;
-    match end {
-        End::Exit(status) if status.success() => Ok(()),
-        End::Exit(status) => Err(Broken::Error(
-            last_line(&output).unwrap_or(format!("exit code {}", exit_code(status))),
-        )),
-        End::Late => Err(Broken::Late("It was stopped after a minute".into())),
-        End::Stopped => Err(Broken::Stopped),
-    }
-}
-
-enum End {
+pub enum End {
     Exit(ExitStatus),
     Late,
     Stopped,
@@ -446,6 +405,7 @@ pub fn as_text(output: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_result_is_the_exit_code_and_what_was_printed() {

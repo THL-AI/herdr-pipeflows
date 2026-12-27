@@ -1,6 +1,7 @@
 //! `pipeflows serve`: the only one that changes jobs. It takes commands from the inbox, runs the steps and writes the state.
 
 use crate::agent::{Agent, Need, News};
+use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
 use crate::job::{Job, Outcome, Refusal, Run, Status, Tab, clip, now};
@@ -12,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -74,7 +76,8 @@ struct Service {
     /// The jobs as they are on the disk.
     saved: BTreeMap<String, Job>,
     running: HashMap<String, Running>,
-    /// The jobs whose `ended` commands run now.
+    beside: Beside,
+    /// The jobs whose `ended` commands are given to `beside`.
     leaving: HashSet<String>,
     control: Control,
     feed: Vec<Value>,
@@ -104,16 +107,18 @@ pub fn serve() -> Result<String, String> {
         result = service.tick(TICK, true);
     }
     // Commands do not outlive the service. The next one runs their steps again. Agents do, and the next one finds them.
-    ENDING.store(true, Ordering::Relaxed); // for the `ended` commands, also when it ends by an error
     for run in service.running.values() {
         run.stop.store(true, Ordering::Relaxed);
     }
     let asked = Instant::now();
     let is_late = || asked.elapsed() > Duration::from_secs(10);
     // Herdr may not answer the thread of an agent. Nobody has to wait for that.
-    while !service.leaving.is_empty()
-        || (service.running.keys()).any(|id| !service.jobs[id].is_by_agent() || !is_late())
-    {
+    let is_open = |id: &String, s: &Service| !s.jobs[id].is_by_agent() || !is_late();
+    while service.running.keys().any(|id| is_open(id, &service)) || service.beside.left > 0 {
+        if is_late() {
+            // Only the `ended` commands run again with the next service, so all had some time to finish.
+            service.beside.stop.store(true, Ordering::Relaxed);
+        }
         let ended = service.tick(Duration::from_millis(100), false);
         result = result.and(ended);
     }
@@ -173,6 +178,17 @@ fn with_note(choice: &str, label: &str) -> Value {
     json!({"choice": choice, "label": label, "note": true})
 }
 
+/// A command of `on` with its title, for `beside`. `what` has happened in the job.
+fn command_of(job: &Job, entry: &Value, what: &str) -> (String, Command) {
+    let mut command = command::bash(entry, &job.results);
+    command
+        .current_dir(&job.repo)
+        .env("PIPEFLOWS_JOB", &job.id)
+        .env("EVENT_TEXT", what)
+        .env("EVENT_PIPELINE", &job.pipeline);
+    (text(entry, "title").into(), command)
+}
+
 impl Service {
     fn load() -> Result<Service, String> {
         let feed = json::read_or(&folders::home().join("events.json"), json!([]))?;
@@ -206,6 +222,7 @@ impl Service {
             jobs,
             saved,
             running: HashMap::new(),
+            beside: Beside::new(),
             leaving: HashSet::new(),
             control,
             feed: feed.as_array().cloned().unwrap_or_default(),
@@ -231,6 +248,19 @@ impl Service {
         let taken = self.inbox();
         if let Ok(message) = message {
             self.hear(message);
+        }
+        while let Some(ended) = self.beside.next_ended() {
+            let Some(mut job) = self.jobs.get(&ended.job).cloned() else {
+                continue;
+            };
+            for (text, level) in ended.told {
+                self.tell(&job, &text, level);
+            }
+            if ended.has_left {
+                self.leaving.remove(&job.id);
+                job.is_leaving = false;
+                self.jobs.insert(job.id.clone(), job);
+            }
         }
         self.end_cancelled();
         self.calls();
@@ -273,6 +303,14 @@ impl Service {
             "start" => {
                 let job = serde_json::from_value(command["job"].clone());
                 self.begin(job.map_err(|e| e.to_string())?);
+                return Ok(true);
+            }
+            "hook" => {
+                let with = serde_json::from_value(command["with"].clone());
+                let with = with.map_err(|e| e.to_string())?;
+                let by = self.jobs.get(text(command, "job")).cloned();
+                let [hook, repo, title] = ["hook", "repo", "title"].map(|k| text(command, k));
+                self.pull(hook, repo, &with, title, by.as_ref());
                 return Ok(true);
             }
             "stop" => {
@@ -360,17 +398,78 @@ impl Service {
         self.jobs.insert(job.id.clone(), job);
     }
 
+    /// Starts each pipeline of a project that listens to a hook. The job that has pulled it, if one has, waits for none of them.
+    fn pull(
+        &mut self,
+        hook: &str,
+        repo: &str,
+        with: &BTreeMap<String, String>,
+        title: &str,
+        by: Option<&Job>,
+    ) {
+        let mut say = |text: &str, level: &str| match by {
+            Some(job) => self.tell(job, text, level),
+            None => {
+                let project = Path::new(repo).file_name().unwrap_or_default();
+                let project = project.to_string_lossy();
+                self.add_event(None, &format!("hook {hook}"), &project, text, level);
+            }
+        };
+        let files = match folders::listeners(Path::new(repo), hook) {
+            Ok(files) => files,
+            Err(why) => return say(&format!("The hook {hook} started nothing: {why}"), "back"),
+        };
+        if files.is_empty() {
+            say(&format!("The hook {hook}: nothing listens to it"), "plain");
+        }
+        let mut jobs = vec![];
+        for file in files {
+            let name = pipeline::name(&file);
+            let start = job::Start {
+                file: &file.to_string_lossy(),
+                set: with.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+                title,
+                by_hook: true,
+                ..job::Start::default()
+            };
+            match job::make(&start) {
+                Ok(job) => {
+                    say(&format!("The hook {hook} starts {name}"), "plain");
+                    jobs.push(job);
+                }
+                Err(why) => {
+                    let text = format!("The hook {hook} did not start {name}: {why}");
+                    say(&text, "back");
+                }
+            }
+        }
+        for job in jobs {
+            self.begin(job);
+        }
+    }
+
     /// One that is in line has not started yet.
     fn tell_start(&mut self, job: &Job) {
         if job.status == Status::InLine {
             return;
         }
         let title = |job: &Job| text(&job.steps[job.at], "title").to_string();
-        let text = match job.caller(&self.jobs) {
-            Some(caller) => format!("{} started, by {}", title(caller), job.pipeline),
-            None => format!("Started {} from {}", job.pipeline, title(job)),
+        let Some(caller) = job.caller(&self.jobs).cloned() else {
+            let who = if job.by_hook {
+                "A hook started"
+            } else {
+                "Started"
+            };
+            let text = format!("{who} {} from {}", job.pipeline, title(job));
+            return self.tell(job, &text, "plain");
         };
-        self.tell(job, &text, "plain");
+        let title = title(&caller);
+        self.tell(
+            job,
+            &format!("{title} started, by {}", job.pipeline),
+            "plain",
+        );
+        self.event(&caller, "started", &title);
     }
 
     /// Lets the next job into each `single` pipeline that has none. The line is kept nowhere: it is all jobs that have not entered, the oldest work first.
@@ -393,15 +492,20 @@ impl Service {
 
     /// Runs the `ended` commands of the jobs that are over, beside the work. The disk knows by now that they are over.
     fn leave(&mut self) {
-        for job in self.jobs.values().filter(|j| j.is_leaving) {
+        let mut over: Vec<&Job> = self.jobs.values().filter(|j| j.is_leaving).collect();
+        over.sort_by(|a, b| a.since.total_cmp(&b.since)); // a called one ends before its caller
+        for job in over {
             if !self.leaving.insert(job.id.clone()) {
-                continue; // they run already
+                continue; // they are on their way already
             }
-            let (job, sender) = (job.clone(), self.sender.clone());
-            std::thread::spawn(move || {
-                let news = News::Ended(command::ended(&job, &ENDING));
-                _ = sender.send((job.id, job.ticket, news));
-            });
+            let end = json!(job.status);
+            let end = end.as_str().unwrap_or("");
+            let commands = job.on.iter();
+            let commands = commands
+                .filter(|e| e["when"] == "ended" && has(e, "run"))
+                .map(|e| command_of(job, e, end))
+                .collect();
+            self.beside.leave(&job.id, commands);
         }
     }
 
@@ -426,16 +530,50 @@ impl Service {
     }
 
     fn tell(&mut self, job: &Job, text: &str, level: &str) {
-        let event = json!({"at": now(), "job": job.id, "title": job.title, "project": job.project, "text": text, "level": level});
-        self.feed.insert(0, event);
-        self.feed.truncate(200);
+        self.add_event(Some(&job.id), &job.title, &job.project, text, level);
     }
 
     /// What the user did to all jobs at once.
     fn tell_all(&mut self, text: &str) {
-        let event = json!({"at": now(), "job": null, "title": "", "project": "", "text": text, "level": "you"});
+        self.add_event(None, "", "", text, "you");
+    }
+
+    fn add_event(
+        &mut self,
+        job: Option<&str>,
+        title: &str,
+        project: &str,
+        text: &str,
+        level: &str,
+    ) {
+        let event = json!({"at": now(), "job": job, "title": title, "project": project, "text": text, "level": level});
         self.feed.insert(0, event);
         self.feed.truncate(200);
+    }
+
+    /// Something has happened in this job: does what its pipeline, and those that called it, have for that in `on`.
+    /// `done` and `ended` are only about the job itself, as for its caller the work goes on.
+    fn event(&mut self, job: &Job, when: &str, what: &str) {
+        let mut next = Some(job.clone());
+        while let Some(job) = next {
+            for entry in job.on.iter().filter(|e| e["when"] == when) {
+                if has(entry, "hook") {
+                    let value = |name: &Value| {
+                        let value = job.results.get(name.as_str().unwrap_or(""));
+                        value.cloned().unwrap_or_default()
+                    };
+                    let with = json::pairs(entry, "with").into_iter();
+                    let with = with
+                        .map(|(name, from)| (name.into(), value(from)))
+                        .collect();
+                    self.pull(text(entry, "hook"), &job.repo, &with, "", Some(&job));
+                } else if when != "ended" {
+                    self.beside.add(&job.id, command_of(&job, entry, what));
+                } // `leave` runs those, when the disk knows that the job is over
+            }
+            let is_its_own = when == "done" || when == "ended";
+            next = job.caller(&self.jobs).filter(|_| !is_its_own).cloned();
+        }
     }
 
     /// Starts the pipelines that are called, and goes on with the caller when one is over.
@@ -647,17 +785,6 @@ impl Service {
 
     /// Does what the news of a run mean for its job.
     fn hear(&mut self, (id, ticket, news): Message) {
-        if let News::Ended(told) = news {
-            self.leaving.remove(&id);
-            if let (Some(told), Some(mut job)) = (told, self.jobs.get(&id).cloned()) {
-                for (text, level) in told {
-                    self.tell(&job, &text, level);
-                }
-                job.is_leaving = false;
-                self.jobs.insert(id, job);
-            }
-            return;
-        }
         let job = self.jobs.get(&id).filter(|j| j.ticket == ticket);
         let (Some(mut job), Some(run)) = (job.cloned(), self.running.get_mut(&id)) else {
             return; // the service is done with this run
@@ -680,7 +807,6 @@ impl Service {
                 }
             }
             News::Left => _ = self.running.remove(&id),
-            News::Ended(_) => {} // see above
         }
         self.jobs.insert(id, job);
     }
@@ -1030,6 +1156,9 @@ impl Service {
             job.passed.remove(text(s, "id"));
         }
         job.forget_after(to);
+        // What a command says about its end begins with the title already.
+        let what = short.strip_prefix(&format!("{title}: ")).unwrap_or(&short);
+        self.event(job, "back", &format!("{title}: {what}"));
         if !by_user {
             let text = format!("{title} sent it back to {}", text(&job.steps[to], "title"));
             self.tell(job, &text, "back");
@@ -1040,9 +1169,10 @@ impl Service {
 
     /// The job is over, done or cancelled.
     fn finish(&mut self, job: &mut Job, status: Status) {
-        // One that was still in line has nothing to clean up.
-        job.is_leaving =
-            job.status != Status::InLine && job.on.iter().any(|e| e["when"] == "ended");
+        // One that was still in line has not begun, so nothing of it ends.
+        let has_begun = job.status != Status::InLine;
+        let is_last = |e: &Value| has(e, "run") && (e["when"] == "done" || e["when"] == "ended");
+        job.is_leaving = has_begun && job.on.iter().any(is_last);
         job.status = status;
         job.since = now();
         let (what, level) = match (status, &job.refused) {
@@ -1052,6 +1182,17 @@ impl Service {
             _ => ("is finished", "good"),
         };
         self.tell(job, &format!("{} {what}", job.pipeline), level);
+        if status == Status::Done && !job.ends_with_failure() {
+            self.event(job, "done", "done");
+        }
+        let end = if status == Status::Done {
+            "done"
+        } else {
+            "cancelled"
+        };
+        if has_begun {
+            self.event(job, "ended", end);
+        }
         if job.parent.is_some() {
             // The copy, the TMPDIR and the tabs belong to the job that the user started.
             return;
@@ -1115,6 +1256,7 @@ impl Service {
             "id": job.cards, "kind": kind, "ask": ask, "why": why, "brief": brief, "options": options,
         }));
         self.tell(job, ask, "you");
+        self.event(job, "waiting", ask);
     }
 
     /// Writes what has changed. The state comes last, so that whoever reads it finds the rest.

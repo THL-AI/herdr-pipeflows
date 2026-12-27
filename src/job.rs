@@ -1,6 +1,6 @@
 //! A job: what `start` makes, the service moves on, and `jobs/<id>.json` keeps.
 
-use crate::json::{self, has, list, pairs, text, texts};
+use crate::json::{has, list, pairs, text, texts};
 use crate::{folders, inbox, pipeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,15 +37,18 @@ pub struct Job {
     pub steps: Vec<Value>,
     /// What the copy of the project needs: the `setup` of all that called it, then its own.
     pub setups: Vec<Value>,
-    /// Which results a caller gets. None: that of the last step that was passed.
-    pub gives: Vec<String>,
-    /// What happens beside the work, as in the file.
+    /// What happens beside the work, see "On" in FORMAT.md.
     #[serde(default)]
     pub on: Vec<Value>,
+    /// Which results a caller gets. None: that of the last step that was passed.
+    pub gives: Vec<String>,
     /// The job that called it.
     pub parent: Option<String>,
     /// The job that the user started: itself, or the first of those that called.
     pub root: String,
+    /// It, or the first of those that called it, was started by a hook and not by the user.
+    #[serde(default)]
+    pub by_hook: bool,
     /// Id of a step -> id of the job that it called.
     pub children: BTreeMap<String, String>,
     pub status: Status,
@@ -106,7 +109,7 @@ pub struct Job {
     /// When it got the only place of its `single` pipeline. None: it is still in line, or there is no such place.
     #[serde(default)]
     pub entered: Option<f64>,
-    /// It is over, but not all of its `ended` commands have run. Until then it keeps its place.
+    /// It is over, but not all of its last commands have run. Until then it keeps its place.
     #[serde(default)]
     pub is_leaving: bool,
     pub since: f64,
@@ -179,17 +182,28 @@ pub fn clip(text: &str, characters: usize) -> String {
     format!("{start}\n\n[...]\n\n{end}")
 }
 
-/// What the command line says about a new job.
+/// What the command line, or a hook, says about a new job.
 #[derive(Default)]
 pub struct Start<'a> {
     pub file: &'a str,
     pub from: Option<&'a str>,
     pub set: Vec<(&'a str, &'a str)>,
     pub text: &'a str,
+    /// What it is called. Without it: the first line of its first input.
+    pub title: &'a str,
+    /// A hook may give more than the pipeline takes.
+    pub by_hook: bool,
 }
 
 /// `pipeflows start`: puts a whole job into the inbox, so nothing can refuse it later. Returns its id.
 pub fn start(o: &Start) -> Result<String, String> {
+    let job = make(o)?;
+    inbox::send(&json!({"cmd": "start", "job": job}))?;
+    Ok(job.id)
+}
+
+/// A new job that nobody has called, at the step where it begins.
+pub fn make(o: &Start) -> Result<Job, String> {
     let file = folders::whole(Path::new(o.file))?;
     let p = pipeline::read(&file).map_err(|bad| bad[0].clone())?;
     let steps = list(&p, "steps");
@@ -200,25 +214,27 @@ pub fn start(o: &Start) -> Result<String, String> {
             .position(|s| s["id"] == id)
             .ok_or(format!("there is no step {id}"))?,
     };
-    if let Some(what) = not_yet(&p, &file, from) {
-        return Err(format!("this version cannot run {what} yet"));
-    }
     let results = given(&p, from, o)?;
     let first = pipeline::inputs(&p)[0].0;
     let about = text(&p, "about");
-    let title = [o.text, results.get(first).map_or("", String::as_str), about]
-        .into_iter()
-        .flat_map(str::lines)
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or_default();
+    let title = [
+        o.title,
+        o.text,
+        results.get(first).map_or("", String::as_str),
+        about,
+    ]
+    .into_iter()
+    .flat_map(str::lines)
+    .map(str::trim)
+    .find(|l| !l.is_empty())
+    .unwrap_or_default();
     let title = title.chars().take(90).collect();
     let id = new_id(text(&p, "name"));
     let mut job = new(id, &file, &p, title, results)?;
     (job.at, job.from) = (from, from);
+    job.by_hook = o.by_hook;
     job.line_up(&p);
-    inbox::send(&json!({"cmd": "start", "job": job}))?;
-    Ok(job.id)
+    Ok(job)
 }
 
 /// The job that a step calls. It works in the copy of its caller.
@@ -226,9 +242,6 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let step = &caller.steps[caller.at];
     let file = called(Path::new(&caller.file), step);
     let p = pipeline::read(&file).map_err(|bad| format!("{}: {}", file.display(), bad[0]))?;
-    if let Some(what) = not_yet(&p, &file, 0) {
-        return Err(format!("this version cannot run {what} yet"));
-    }
     let value = |name: &Value| {
         let name = name.as_str().unwrap_or("");
         caller.results.get(name).cloned().unwrap_or_default()
@@ -238,6 +251,7 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let mut job = new(id, &file, &p, caller.title.clone(), results.collect())?;
     job.parent = Some(caller.id.clone());
     job.root = caller.root.clone();
+    job.by_hook = caller.by_hook;
     job.mcp &= caller.mcp;
     // Its first step has to know why the work is done once more.
     job.feedback = caller.feedback.clone();
@@ -285,6 +299,7 @@ fn new(
         gives: texts(p, "gives").into_iter().map(String::from).collect(),
         on: list(p, "on").to_vec(),
         parent: None,
+        by_hook: false,
         children: BTreeMap::new(),
         status: Status::Queued,
         at: 0,
@@ -432,6 +447,14 @@ impl Job {
                 .is_some_and(|w| w == "else")
     }
 
+    /// Whether a no or a failure has ended it, also by an `else` that leads to the end. For its caller that is no failure.
+    pub fn ends_with_failure(&self) -> bool {
+        // Ways lead only down, and going back forgets what was passed below.
+        let passed = |s: &&Value| self.passed.contains_key(text(s, "id"));
+        let last = self.steps.iter().rfind(passed);
+        self.refused.is_some() || last.is_some_and(|s| self.has_failed(s))
+    }
+
     /// Whether the agent in this tab has got the work of the current run.
     pub fn has_its_work(&self, tab: &Tab) -> bool {
         tab.told == self.ticket
@@ -552,6 +575,9 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
     let mut out = BTreeMap::new();
     for (name, value) in &o.set {
         if !names.contains(name) {
+            if o.by_hook {
+                continue;
+            }
             let names = names.join(", ");
             return Err(format!("there is no input {name}; it has {names}"));
         }
@@ -581,33 +607,6 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
         made.push(text(s, "gives"));
     }
     Ok(out)
-}
-
-/// What the file has that the engine does not do yet. It is refused, as leaving it out would give the job another meaning.
-/// Steps that a job from the step `from` on never comes to do not matter.
-fn not_yet(p: &Value, file: &Path, from: usize) -> Option<String> {
-    let steps = list(p, "steps");
-    let goes_back_to = |s: &Value| steps.iter().position(|to| to["id"] == s["back"]["to"]);
-    let mut first = from;
-    while let Some(to) = steps[first..].iter().filter_map(goes_back_to).min()
-        && to < first
-    {
-        first = to;
-    }
-    for s in &steps[first..] {
-        if s["kind"] == "pipeline" {
-            let file = called(file, s);
-            // Whether it can be read at all, the check of the caller has said.
-            let what = json::read(&file).ok().and_then(|p| not_yet(&p, &file, 0));
-            if what.is_some() {
-                return what;
-            }
-        }
-    }
-    let mut on = list(p, "on").iter();
-    let is_other = |e: &Value| e["when"] != "ended" || has(e, "hook");
-    on.any(is_other)
-        .then(|| "a pipeline with anything but `ended` commands in `on`".into())
 }
 
 /// The name of the pipeline and four characters that no job of it has.

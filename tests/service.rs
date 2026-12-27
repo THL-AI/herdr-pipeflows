@@ -277,15 +277,6 @@ fn a_start_in_the_middle_and_what_start_refuses() {
         let args = [&["start", "--file", file], args].concat();
         assert_eq!(run(&d, &args).0, code, "{args:?}");
     }
-    let mut hook: Value = serde_json::from_str(&pipeline("p", command("true"))).unwrap();
-    hook["on"] = json!([{"when": "ended", "hook": "x"}]);
-    fs::write(d.join(file), hook.to_string()).unwrap();
-    let (code, _, err) = run(&d, &["start", "--file", file, "x"]);
-    assert_eq!(
-        (code, err.contains("anything but `ended` commands")),
-        (1, true),
-        "{err}"
-    );
 }
 
 /// The line in the feed about work that is kept.
@@ -1650,4 +1641,208 @@ fn prices_come_from_all_agents_and_outlive_their_conversations() {
     });
     fs::remove_dir_all(d.join("me")).unwrap();
     look();
+}
+
+/// Commands beside the work have some seconds to finish when the service ends, as no other service runs them again.
+/// Only the `ended` ones it does, see `a_single_pipeline_is_free_after_the_last_commands_of_a_cancelled_job`.
+#[test]
+fn what_runs_beside_the_work_when_something_goes_back_and_the_service_ends() {
+    let d = folder("beside");
+    make_repo(&d);
+    let steps = json!([
+        step("make", json!({})),
+        step(
+            "look",
+            json!({"run": "[ -e seen ] || { touch seen; echo bad; exit 1; }", "back": {"to": "make", "max": 1}})
+        ),
+    ]);
+    let on = json!([
+        {"when": "back", "title": "Back", "run": "echo \"$EVENT_PIPELINE, $EVENT_TEXT, $PIPEFLOWS_JOB\" > ../back"},
+        {"when": "done", "title": "Quick", "run": "sleep 2; touch ../quick"},
+        {"when": "done", "title": "Slow", "run": "echo $$ > ../pid; sleep 50"},
+        {"when": "done", "title": "Later", "run": "touch ../later"},
+    ]);
+    let p = json!({"name": "p", "about": "x", "input": "x", "steps": steps, "on": on});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let mut service = serve(&d);
+    job(&d, id.trim(), "done");
+    service.end("-TERM");
+
+    let back = fs::read_to_string(d.join("back")).unwrap();
+    assert_eq!(back, format!("p, look: failed. bad, {}\n", id.trim()));
+    assert!(d.join("quick").exists() && !d.join("later").exists());
+    let pid = fs::read_to_string(d.join("pid")).unwrap();
+    assert!(!is_alive(pid.trim()), "commands do not outlive the service");
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    for text in [
+        "Quick: done",
+        "Slow: failed. The service ended",
+        "Later: failed. The service ended",
+    ] {
+        assert!(state.contains(text), "{text}: {state}");
+    }
+}
+
+/// A no or a failure that an `else` leads to the end is no `done`, but the caller goes on. One further up does not count.
+#[test]
+fn done_comes_only_without_a_failure_at_the_end() {
+    let d = folder("done");
+    make_repo(&d);
+    let write = |name: &str, steps: Value| {
+        let on = json!([
+            {"when": "done", "title": "Done", "run": "echo \"$EVENT_PIPELINE\" >> ../done"},
+            {"when": "ended", "title": "Ended", "run": "echo \"$EVENT_PIPELINE $EVENT_TEXT\" >> ../ended"},
+        ]);
+        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps, "on": on});
+        let file = format!("shop/.pipeflows/{name}.json");
+        fs::write(d.join(file), p.to_string()).unwrap();
+    };
+    let ask = json!({"id": "ask", "title": "Ask", "kind": "human", "needs": ["input"], "gives": "ask-out", "ask": "Release it?", "else": "end"});
+    write("no", json!([ask]));
+    write(
+        "failed",
+        json!([step("a", json!({"run": "false", "else": "end"}))]),
+    );
+    write("bad", json!([step("a", json!({"run": "false"}))]));
+    write(
+        "failed-call",
+        json!([
+            call("bad", json!({"else": "end", "next": "z"})),
+            step("z", json!({}))
+        ]),
+    );
+    write(
+        "later",
+        json!([
+            step("a", json!({"run": "false", "else": "z", "next": "z"})),
+            step("z", json!({}))
+        ]),
+    );
+    write("caller", json!([call("no", json!({}))]));
+    // Here `else` is the name of a case.
+    write(
+        "case",
+        json!([
+            {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "run": "echo else", "to": {"else": "end", "z": "z"}},
+            step("z", json!({}))
+        ]),
+    );
+
+    let _service = serve(&d);
+    let lines = |file: &str| {
+        let text = fs::read_to_string(d.join(file)).unwrap_or_default();
+        text.lines().map(String::from).collect::<Vec<_>>()
+    };
+    for (name, ended, done) in [
+        ("no", &["no"][..], &[][..]),
+        ("failed", &["failed"], &[]),
+        ("failed-call", &["bad", "failed-call"], &[]),
+        ("later", &["later"], &["later"]),
+        ("caller", &["no", "caller"], &["caller"]),
+        ("case", &["case"], &["case"]),
+    ] {
+        for file in ["done", "ended"] {
+            fs::write(d.join(file), "").unwrap();
+        }
+        let file = format!("shop/.pipeflows/{name}.json");
+        let (code, id, err) = run(&d, &["start", "--file", &file, "it"]);
+        assert_eq!(code, 0, "{err}");
+        if ["no", "caller"].contains(&name) {
+            let card = until("the user is asked", || {
+                let text = fs::read_to_string(d.join("home/state.json")).ok()?;
+                let state: Value = serde_json::from_str(&text).unwrap();
+                state["cards"].get(0).cloned()
+            });
+            let of = card["job"].as_str().unwrap();
+            let (code, _, err) = run(&d, &["answer", of, &card["id"].to_string(), "no"]);
+            assert_eq!(code, 0, "{err}");
+        }
+        job(&d, id.trim(), "done");
+        // They run one after the other, so with the last `ended` each `done` has run.
+        until("all have ended", || {
+            (lines("ended").len() >= ended.len()).then_some(())
+        });
+        let ended: Vec<_> = ended.iter().map(|n| format!("{n} done")).collect();
+        assert_eq!(lines("ended"), ended, "{name}");
+        assert_eq!(lines("done"), done, "{name}");
+    }
+}
+
+/// What is in line has not started: not for the feed, and not for `on` of its caller. The place is also free only after `done`.
+#[test]
+fn a_single_pipeline_with_hooks_and_a_caller() {
+    let d = folder("single-hooks");
+    make_repo(&d);
+    let write = |name: &str, p: Value| {
+        let file = format!("shop/.pipeflows/{name}.json");
+        fs::write(d.join(file), p.to_string()).unwrap();
+    };
+    write(
+        "one",
+        json!({"name": "one", "about": "x", "input": "x", "single": true, "steps": [step("a", json!({}))],
+            "on": [{"when": "done", "title": "Done", "run": "echo done >> ../log; until [ -e ../go ]; do sleep 0.05; done"},
+                   {"when": "ended", "hook": "after", "with": {"input": "input"}}]}),
+    );
+    write(
+        "after",
+        json!({"name": "after", "about": "x", "input": "x", "steps": [step("a", json!({}))]}),
+    );
+    write(
+        "p",
+        json!({"name": "p", "about": "x", "input": "x", "steps": [call("one", json!({}))],
+            "on": [{"when": "started", "title": "Tell", "run": "echo started >> ../log"}]}),
+    );
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 3}"#).unwrap();
+    let _service = serve(&d);
+    let hook = |input: &str| {
+        let bin = env!("CARGO_BIN_EXE_pipeflows");
+        let home = d.join("home");
+        let home = home.display();
+        in_shop(
+            &d,
+            &format!("PIPEFLOWS_HOME='{home}' '{bin}' hook one --set input={input}"),
+        );
+    };
+    let count = |text: &str| feed(&d, "plain").iter().filter(|t| *t == text).count();
+    let log = || fs::read_to_string(d.join("log")).unwrap_or_default();
+    // Hooks are only for the projects that it knows.
+    let (code, _, err) = run(&d, &["check", "shop/.pipeflows/one.json"]);
+    assert_eq!(code, 0, "{err}");
+    hook("first");
+    until("its last command runs", || {
+        (log() == "done\n").then_some(())
+    });
+    until("the hook of `ended` waits for nothing", || {
+        (count("A hook started after from a") == 1).then_some(())
+    });
+    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "second"]);
+    assert_eq!(code, 0, "{err}");
+    let in_line = until("it is in line", || {
+        let j = job(&d, id.trim(), "queued");
+        let child = j["child"].as_str().map(String::from);
+        child.filter(|_| j["note"].as_str().unwrap().contains("in use by first"))
+    });
+    hook("third");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count("A hook started one from a"), 1);
+    assert_eq!(count("one started, by one"), 0);
+
+    // One that is cancelled in line has not begun, so its hooks are not pulled.
+    assert_eq!(run(&d, &["cancel", id.trim()]).0, 0);
+    job(&d, &in_line, "cancelled");
+    assert_eq!(count("A hook started after from a"), 1);
+    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "fourth"]);
+    assert_eq!(code, 0, "{err}");
+    job(&d, id.trim(), "queued");
+    assert_eq!(log(), "done\n");
+    fs::write(d.join("go"), "").unwrap();
+    job(&d, id.trim(), "done");
+    until("all is told", || {
+        let is_all = count("A hook started one from a") == 2
+            && count("one started, by one") == 1
+            && count("A hook started after from a") == 3;
+        (is_all && log() == "done\ndone\nstarted\ndone\n").then_some(())
+    });
 }
