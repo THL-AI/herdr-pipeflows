@@ -153,7 +153,8 @@ pub fn work(job: &Job, knows_work: bool, knows_about: bool) -> String {
             read.join("\n")
         ));
     }
-    let last = job.results.get(gives).map_or("", String::as_str);
+    let last = job.results.get(gives).filter(|_| job.has_result_of(step));
+    let last = last.map_or("", String::as_str);
     for (title, text) in [
         ("What this step gave last time", last),
         ("Why it was sent back", &job.feedback),

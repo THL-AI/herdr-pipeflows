@@ -739,7 +739,7 @@ impl Service {
         let briefs: Vec<&str> = briefs
             .filter_map(|name| Some(child.briefs.get(name)?.as_str()))
             .collect();
-        job.set_brief(briefs.join("\n\n"));
+        job.brief = briefs.join("\n\n");
         let text = child.answer();
         let Some(refusal) = &child.refused else {
             return self.go_on(job, "", text);
@@ -782,8 +782,8 @@ impl Service {
             let mut said = vec![];
             for s in &job.steps[..job.at] {
                 let gives = text(s, "gives");
-                // One that was not on the way may give the same.
-                let is_its = needs.contains(&gives) && job.passed.contains_key(text(s, "id"));
+                // Another one may give the same.
+                let is_its = needs.contains(&gives) && job.has_result_of(s);
                 if let Some(brief) = job.briefs.get(gives).filter(|_| is_its) {
                     said.push(format!("**{}**\n\n{brief}", text(s, "title")));
                 }
@@ -1001,7 +1001,7 @@ impl Service {
             // It is one thing for the whole job, whichever pipeline has found it out.
             self.top(job).about = clip(&about, 1200);
         }
-        job.set_brief(clip(&brief, 3000));
+        job.brief = clip(&brief, 3000);
         let text = clip(&result, 20_000);
         self.over(
             job,
@@ -1203,17 +1203,13 @@ impl Service {
 
     /// The step is over with this result, by the way with this word, see `pipeline::ways`.
     fn go_on(&mut self, job: &mut Job, way: &str, result: String) {
-        let step = &job.steps[job.at];
-        let (id, gives) = (text(step, "id"), text(step, "gives"));
+        let id = text(&job.steps[job.at], "id");
         let ways = pipeline::ways(&job.steps, job.at);
         let to = ways.iter().find(|(word, _)| *word == way);
         let (_, to) = to.expect("a step is left only by a way of its own");
         let to = job.steps.iter().position(|s| s["id"] == *to);
         job.passed.insert(id.into(), way.into());
-        if !gives.is_empty() {
-            job.results.insert(gives.into(), result);
-            job.givers.insert(gives.into(), id.into());
-        }
+        job.keep_result(result);
         self.move_to(job, to.unwrap_or(usize::MAX));
     }
 
@@ -1222,6 +1218,7 @@ impl Service {
         job.errors = 0;
         job.interrupted = false;
         job.reply.clear();
+        job.brief.clear();
         job.at = at.min(job.steps.len());
         if job.at < job.steps.len() {
             job.arrive();
