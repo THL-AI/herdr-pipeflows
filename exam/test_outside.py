@@ -387,6 +387,15 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(len(self.calls()), 1)
 
+    def test_a_late_agent_gets_its_time_again(self):
+        self.settings(stepMinutes=0.05)
+        id = self.begin(ONLY, answers=[{"sleep": 5}])
+        self.assertIn("has worked", self.pick(id, "go", kind="late")["ask"])
+        time.sleep(1)  # while it still works
+        self.assertEqual(self.state()["cards"], [], "it does not ask again at once")
+        self.job(id, "done")
+        self.assertEqual(len(self.calls()), 1)
+
     def test_a_crash_is_tried_twice(self):
         id = self.begin(ONLY, answers=[{"crash": 1}, {"crash": 1}, {}])
         self.pick(id, "again", kind="stuck")
