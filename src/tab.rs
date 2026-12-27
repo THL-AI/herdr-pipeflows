@@ -2,7 +2,7 @@
 //! and tabs outlive an update of the engine, so these names stay as they are.
 
 use crate::folders;
-use crate::job::Job;
+use crate::job::{Job, one_line};
 
 /// The tabs that the user opens with `pipeflows log` and `pipeflows try`. No step can be called so.
 pub const LOG: &str = "+log";
@@ -23,7 +23,7 @@ pub fn names(job: &Job, step: &str) -> Names {
         name: hashed(&format!("{}/{step}", job.id)),
         space: space(job),
         id: format!("pl-{}-{step}", job.id),
-        title: job.title.chars().take(40).collect(),
+        title: one_line(&job.title, 40),
     }
 }
 

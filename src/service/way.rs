@@ -2,7 +2,7 @@
 
 use super::Service;
 use crate::command::Answer;
-use crate::job::{Job, Outcome, Refusal, Run, Status, clip, now};
+use crate::job::{Job, Outcome, Refusal, Run, Status, clip, now, one_line};
 use crate::json::{has, text, texts};
 use crate::{folders, job, notice, pipeline};
 use serde_json::{Value, json};
@@ -391,7 +391,7 @@ impl Service {
         if !job.reply.is_empty() {
             why += &format!("\n\nThe user added: {}", job.reply);
         }
-        let short: String = short.chars().take(200).collect();
+        let short = one_line(short, 200);
         let is_too_often = rounds > step["back"]["max"].as_u64().unwrap_or(0);
         let goes_to = (!is_too_often).then(|| text(&job.steps[to], "id"));
         let back =
