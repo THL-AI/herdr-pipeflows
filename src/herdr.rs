@@ -1,6 +1,6 @@
 //! All that the engine wants from Herdr, which holds the agents in its tabs. See "Around the engine" in INTERFACE.md.
 
-use crate::command::program;
+use crate::command::{program, spawn};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -69,9 +69,7 @@ pub fn call(path: &Path, args: &[&str], seconds: u64) -> Result<String, Trouble>
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = command
-        .spawn()
-        .map_err(|e| Trouble::Refused(format!("{what}: {e}")))?;
+    let child = spawn(&mut command).map_err(|e| Trouble::Refused(format!("{what}: {e}")))?;
     let pid = child.id() as libc::pid_t;
     let (sender, over) = mpsc::channel();
     std::thread::spawn(move || sender.send(child.wait_with_output()));

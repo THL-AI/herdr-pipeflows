@@ -1,5 +1,6 @@
 //! A Mac does not fall asleep by itself while there is work. Closing the lid still does it.
 
+use crate::command::spawn;
 use std::process::{Child, Command, Stdio};
 
 /// Holds the `caffeinate` of macOS while the Mac has to stay awake.
@@ -14,7 +15,7 @@ impl Awake {
             let service = std::process::id().to_string();
             let mut command = Command::new("caffeinate");
             command.args(["-i", "-w", &service]).stdin(Stdio::null());
-            let child = command.spawn();
+            let child = spawn(&mut command);
             self.0 = child.map_err(|e| eprintln!("caffeinate: {e}")).ok();
         } else if !is_busy && let Some(mut child) = self.0.take() {
             // Both fail only when it is gone already.
