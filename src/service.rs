@@ -7,7 +7,7 @@ use crate::inbox::{self, Parts};
 use crate::job::{By, Job, Outcome, Refusal, Run, Status, clip, now};
 use crate::json::{has, list, text, texts};
 use crate::timers::Switch;
-use crate::{card, copy, folders, herdr, job, json, notice, pipeline, prices, state, tab, timers};
+use crate::{copy, folders, herdr, job, json, notice, pipeline, prices, state, tab, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -67,8 +67,19 @@ pub struct Control {
     pub until: f64,
 }
 
-/// What the thread of a run says: the id of its job, its ticket, and the news.
-type Message = (String, u64, News);
+/// What a thread tells the service.
+enum Message {
+    /// About a run: the id of its job, its ticket, and the news.
+    Run(String, u64, News),
+    /// About the copy of the project that belongs to a job.
+    Copy {
+        job: String,
+        /// How much has changed in it, if git could say it.
+        files: Option<String>,
+        /// It is cleared up, and this is what the user has to know of what stays.
+        cleared: Option<Vec<String>>,
+    },
+}
 
 struct Service {
     settings: Settings,
@@ -80,6 +91,11 @@ struct Service {
     beside: Beside,
     /// The jobs whose `ended` commands are given to `beside`.
     leaving: HashSet<String>,
+    /// The copies where a run has ended since git was last asked about them, by the job that the user started.
+    touched: HashSet<String>,
+    /// Those that a thread asks git about now.
+    at_git: HashSet<String>,
+    stop_git: Arc<AtomicBool>,
     control: Control,
     /// All timers of all known projects, as their files say now.
     timetable: Vec<Value>,
@@ -121,12 +137,18 @@ pub fn serve() -> Result<String, String> {
     }
     let asked = Instant::now();
     let is_late = || asked.elapsed() > Duration::from_secs(10);
+    // Git was asked to stop by then. If it does not, or a big folder is deleted, the next service goes on with that.
+    let is_too_late = || asked.elapsed() > Duration::from_secs(17);
     // Herdr may not answer the thread of an agent. Nobody has to wait for that.
     let is_open = |id: &String, s: &Service| !s.jobs[id].is_by_agent() || !is_late();
-    while service.running.keys().any(|id| is_open(id, &service)) || service.beside.left > 0 {
+    while service.running.keys().any(|id| is_open(id, &service))
+        || service.beside.left > 0
+        || !service.at_git.is_empty() && !is_too_late()
+    {
         if is_late() {
             // Only the `ended` commands run again with the next service, so all had some time to finish.
             service.beside.stop.store(true, Ordering::Relaxed);
+            service.stop_git.store(true, Ordering::Relaxed);
         }
         let ended = service.tick(Duration::from_millis(100), false);
         result = result.and(ended);
@@ -234,6 +256,9 @@ impl Service {
             running: HashMap::new(),
             beside: Beside::new(),
             leaving: HashSet::new(),
+            touched: HashSet::new(),
+            at_git: HashSet::new(),
+            stop_git: Arc::default(),
             control,
             timetable: vec![],
             saved_switches: switches.clone(),
@@ -291,6 +316,7 @@ impl Service {
         self.forget();
         self.save()?;
         if starts {
+            self.look_after_copies();
             self.leave();
         }
         // Only now, or a crash could lose what they said.
@@ -472,7 +498,7 @@ impl Service {
         // When something of its copy is left, the user has to know of it.
         let is_gone = |id: &str| !folders::work(id).exists() && !folders::old(id).exists();
         let jobs = self.jobs.values();
-        let jobs = jobs.filter(|j| j.found_nothing() && is_gone(&j.id));
+        let jobs = jobs.filter(|j| j.found_nothing() && !j.is_clearing && is_gone(&j.id));
         let ids: Vec<String> = jobs.map(|j| j.id.clone()).collect();
         for id in ids {
             self.jobs.remove(&id);
@@ -587,7 +613,9 @@ impl Service {
 
     /// Runs the `ended` commands of the jobs that are over, beside the work. The disk knows by now that they are over.
     fn leave(&mut self) {
-        let mut over: Vec<&Job> = self.jobs.values().filter(|j| j.is_leaving).collect();
+        let over = self.jobs.values();
+        let over = over.filter(|j| j.is_leaving && !j.is_clearing);
+        let mut over: Vec<&Job> = over.collect();
         over.sort_by(|a, b| a.since.total_cmp(&b.since)); // a called one ends before its caller
         for job in over {
             if !self.leaving.insert(job.id.clone()) {
@@ -602,6 +630,50 @@ impl Service {
                 .collect();
             self.beside.leave(&job.id, commands);
         }
+    }
+
+    /// Asks git about the copies of the project, each in a thread of its own, as git may hang: how much a run has changed, and
+    /// whether the copy of a job that is over can go. The disk knows by now which jobs are over.
+    fn look_after_copies(&mut self) {
+        for job in self.jobs.values().filter(|j| j.id == j.root) {
+            let is_touched = self.touched.contains(&job.id);
+            if !(is_touched || job.is_clearing) || !self.at_git.insert(job.id.clone()) {
+                continue; // nothing to ask, or the last answer is not here yet
+            }
+            self.touched.remove(&job.id);
+            let (id, repo, clears) = (job.id.clone(), job.repo.clone(), job.is_clearing);
+            let (stop, sender) = (self.stop_git.clone(), self.sender.clone());
+            let minutes = self.settings.step_minutes;
+            std::thread::spawn(move || {
+                let files = copy::changed(&id, minutes, &stop);
+                let clear = || copy::remove(&id, Path::new(&repo), minutes, &stop);
+                let cleared = clears.then(clear).flatten();
+                // Nobody listens any more when the service has ended.
+                let _ = sender.send(Message::Copy {
+                    job: id,
+                    files,
+                    cleared,
+                });
+            });
+        }
+    }
+
+    /// What git has said about the copy of a job.
+    fn copy_seen(&mut self, id: &str, files: Option<String>, cleared: Option<Vec<String>>) {
+        self.at_git.remove(id);
+        let Some(mut job) = self.jobs.get(id).cloned() else {
+            return;
+        };
+        if let Some(files) = files {
+            job.files = files;
+        }
+        if let Some(stays) = cleared {
+            for text in stays {
+                self.tell(&job, &text, "you");
+            }
+            job.is_clearing = false;
+        }
+        self.jobs.insert(job.id.clone(), job);
     }
 
     /// The jobs with this status, those first that were started first. A called pipeline is as old as the job that the user started.
@@ -874,7 +946,7 @@ impl Service {
         let task = Task::new(job, self.settings.step_minutes, stop);
         let (id, ticket, sender) = (job.id.clone(), job.ticket, self.sender.clone());
         // Nobody listens any more when the service ends.
-        let tell = move |news| _ = sender.send((id.clone(), ticket, news));
+        let tell = move |news| _ = sender.send(Message::Run(id.clone(), ticket, news));
         if job.is_by_agent() {
             // A talk may change what the job is about.
             let knows_about = !job.is_talk() && !job.top(&self.jobs).about.is_empty();
@@ -885,8 +957,16 @@ impl Service {
         }
     }
 
-    /// Does what the news of a run mean for its job.
-    fn hear(&mut self, (id, ticket, news): Message) {
+    /// Does what the news of a thread mean for its job.
+    fn hear(&mut self, message: Message) {
+        let (id, ticket, news) = match message {
+            Message::Run(id, ticket, news) => (id, ticket, news),
+            Message::Copy {
+                job,
+                files,
+                cleared,
+            } => return self.copy_seen(&job, files, cleared),
+        };
         let job = self.jobs.get(&id).filter(|j| j.ticket == ticket);
         let (Some(mut job), Some(run)) = (job.cloned(), self.running.get_mut(&id)) else {
             return; // the service is done with this run
@@ -958,9 +1038,7 @@ impl Service {
         let session = job.tabs.get(step).map(|t| t.session.clone());
         let session = session.unwrap_or_default();
         let step = step.to_string();
-        if let Some(files) = copy::changed(&job.root) {
-            self.top(job).files = files;
-        }
+        self.touched.insert(job.root.clone());
         job.runs.push(Run {
             step,
             outcome,
@@ -1313,9 +1391,7 @@ impl Service {
             let text = "Herdr does not answer, so tabs of its agents may still be open";
             self.tell(job, text, "you");
         }
-        for text in copy::remove(&job.id, Path::new(&job.repo)) {
-            self.tell(job, &text, "you");
-        }
+        job.is_clearing = true; // `look_after_copies` does it
         let tmp = folders::tmp(&job.id);
         if tmp.exists()
             && let Err(e) = fs::remove_dir_all(&tmp)
@@ -1338,6 +1414,7 @@ impl Service {
     }
 
     /// Makes the job wait for the user. Each card also offers to cancel. `said` is the main part of what they read, with its heading.
+    /// The state puts the rest around it, as git may say only later how much has changed.
     fn card(
         &mut self,
         job: &mut Job,
@@ -1353,12 +1430,12 @@ impl Service {
             "the job"
         };
         options.push(option("cancel", &format!("Cancel {whole}")));
-        let brief = card::brief(&self.jobs, job, &options, said);
         job.status = Status::Waiting;
         job.since = now();
         job.cards += 1;
         job.card = Some(json!({
-            "id": job.cards, "kind": kind, "ask": ask, "why": why, "brief": brief, "options": options,
+            "id": job.cards, "kind": kind, "ask": ask, "why": why, "options": options,
+            "said": {"title": said.0, "text": said.1},
         }));
         self.tell(job, ask, "you");
         self.event(job, "waiting", ask);

@@ -135,6 +135,9 @@ pub struct Job {
     /// It is over, but not all of its last commands have run. Until then it keeps its place.
     #[serde(default)]
     pub is_leaving: bool,
+    /// It is over, but its copy of the project is not cleared up yet. Until then others see it as working, and it keeps its place.
+    #[serde(default)]
+    pub is_clearing: bool,
     pub since: f64,
 }
 
@@ -381,6 +384,7 @@ fn new(
         created: now(),
         entered: None,
         is_leaving: false,
+        is_clearing: false,
         since: 0.0,
     })
 }
@@ -396,7 +400,7 @@ impl Job {
 
     /// Whether it has the only place of its `single` pipeline, also while it waits for the user.
     fn has_place(&self) -> bool {
-        self.entered.is_some() && (!self.is_over() || self.is_leaving)
+        self.entered.is_some() && (!self.is_over() || self.is_leaving || self.is_clearing)
     }
 
     /// The job that this one, which is in line, waits for.

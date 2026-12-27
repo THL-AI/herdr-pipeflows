@@ -4,7 +4,7 @@ use crate::command::{last_line, read_ends};
 use crate::job::{self, Job, Status, now};
 use crate::json::{self, list, text};
 use crate::service::{Control, Running, Settings};
-use crate::{draw, folders, pipeline, tab};
+use crate::{card, draw, folders, pipeline, tab};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -48,15 +48,22 @@ pub fn view(
         .iter()
         .map(|j| row(j, jobs, running, control))
         .collect();
-    let cards: Vec<Value> = waiting.into_iter().filter_map(card).collect();
+    let cards = waiting.into_iter().filter_map(|j| card(j, jobs));
+    let cards: Vec<Value> = cards.collect();
     json!({
         "interface": 1, "stopped": control.stopped, "until": control.until, "maxParallel": settings.max_parallel,
         "jobs": rows, "cards": cards, "feed": &feed[..feed.len().min(60)], "timetable": timetable,
     })
 }
 
-fn card(job: &Job) -> Option<Value> {
+fn card(job: &Job, jobs: &BTreeMap<String, Job>) -> Option<Value> {
     let mut card = job.card.clone()?;
+    let said = card.as_object_mut()?.remove("said");
+    // One that an older service has made has its whole text already.
+    if let Some(said) = said {
+        let said = (text(&said, "title"), text(&said, "text"));
+        card["brief"] = card::brief(jobs, job, list(&card, "options"), said).into();
+    }
     let work = folders::work(&job.root);
     let work = work.exists().then(|| work.display().to_string());
     let work = work.unwrap_or_default();
@@ -108,6 +115,7 @@ fn row(
     let at = deepest.steps.get(deepest.at); // none when it is done
     let title = at.map_or("", |s| text(s, "title"));
     let mut note: String = match status {
+        _ if job.is_clearing => "clears up its copy of the project".into(),
         Status::Queued if control.stopped => "stopped by you".into(),
         Status::Queued if now() < control.until => "waits for the limit".into(),
         Status::Queued | Status::InLine => match deepest.is_after(jobs) {
@@ -129,6 +137,8 @@ fn row(
     };
     let shown = if control.stopped && status == Status::Queued {
         json!("stopped")
+    } else if job.is_clearing {
+        json!(Status::Working)
     } else {
         json!(status)
     };
@@ -181,7 +191,7 @@ fn row(
         .map(|s| address(s).filter(|_| has_tabs))
         .collect();
     let at = if job.status == Status::Done {
-        job.steps.len()
+        job.steps.len() - usize::from(job.is_clearing)
     } else {
         job.at
     };
@@ -263,7 +273,7 @@ pub fn past(project: &str, limit: usize) -> Result<String, String> {
     newest.sort_by(|a, b| b.created.total_cmp(&a.created));
     let mut roots: Vec<&str> = newest
         .iter()
-        .filter(|j| j.id == j.root && j.is_over())
+        .filter(|j| j.id == j.root && j.is_over() && !j.is_clearing)
         .map(|j| j.id.as_str())
         .collect();
     let more = roots.len() > limit;

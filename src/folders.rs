@@ -1,6 +1,6 @@
 //! The data folder, the projects that it knows, and the folder of the user.
 
-use crate::command::program;
+use crate::git::BY_HAND;
 use crate::{draw, json, pipeline, timers};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -142,7 +142,8 @@ pub fn repo_around(folder: &Path) -> Result<PathBuf, String> {
         "--git-common-dir",
         "--show-toplevel",
     ];
-    let both = git(folder, &ask).map_err(|why| {
+    let both = BY_HAND.ask(folder, &ask).map_err(|why| {
+        let why = String::from(why);
         format!("This is no folder of a git project. Say which one: --repo FOLDER\n{why}")
     })?;
     let (common, top) = both.split_once('\n').unwrap_or((&both, &both));
@@ -176,30 +177,11 @@ pub fn list() -> Result<String, String> {
     Ok(Value::from(out).to_string())
 }
 
-/// What git prints, or why it failed. It locks nothing that it does not need to.
-pub fn git(folder: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = program("git");
-    command
-        .args(args)
-        .current_dir(folder)
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    let place = folder.display();
-    let done = command
-        .output()
-        .map_err(|e| format!("git in {place}: {e}"))?;
-    if done.status.success() {
-        Ok(String::from_utf8_lossy(&done.stdout).trim_end().to_string())
-    } else {
-        let why = String::from_utf8_lossy(&done.stderr);
-        Err(format!("git in {place}: {}", why.trim()))
-    }
-}
-
 /// `pipeflows unseen`. A job starts from the default branch as it is on the remote; this is what the folder of the user has beyond it.
 pub fn unseen(file: &Path) -> Result<String, String> {
     let file = whole(file)?;
     let (_, repo) = repo_of(&file)?;
-    let git = |args: &[&str]| git(Path::new(&repo), args);
+    let git = |args: &[&str]| BY_HAND.ask(Path::new(&repo), args);
     // The pipelines are read from the folder of the user, so they are no news for a job.
     let files = git(&[
         "status",
