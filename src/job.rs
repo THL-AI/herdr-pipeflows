@@ -467,15 +467,10 @@ impl Job {
     }
 
     /// Takes away the results of the steps after the one with this index, and what the user would read about them.
-    /// A step that has not run may give the same name as an earlier one, whose result stays.
     pub fn forget_after(&mut self, to: usize) {
         let failed = text(&self.steps[self.at], "gives");
-        let (before, after) = self.steps.split_at(to + 1);
-        let gives = |steps: &[Value], name: &str| steps.iter().any(|s| text(s, "gives") == name);
-        self.results.retain(|name, _| match self.givers.get(name) {
-            Some(id) => before.iter().any(|s| text(s, "id") == id),
-            None => gives(before, name) || !gives(after, name),
-        });
+        self.results
+            .retain(|name, _| pipeline::stays(&self.steps, to, name, self.givers.get(name)));
         // The step that sends back may have written about its failure, under a name that an earlier one gives too.
         self.briefs
             .retain(|name, _| name != failed && self.results.contains_key(name));
