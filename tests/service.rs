@@ -40,6 +40,9 @@ fn serve_with(d: &Path, more: &[(&str, &Path)]) -> Service {
         .envs(more.iter().copied())
         .env("PIPEFLOWS_HOME", d.join("home"))
         .env("CLAUDECODE", "1")
+        // Or it would look for conversations of the real user.
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("XDG_DATA_HOME")
         .stderr(Stdio::null());
     Service(command.spawn().unwrap())
 }
@@ -1042,4 +1045,104 @@ It was started with:
     assert_eq!(run(&d, &["answer", id, &number, "yes"]).0, 0);
     job(&d, id, "done");
     until("the tab is closed", || (!is_alive(&tried)).then_some(()));
+}
+
+/// What `numbers` says of a pipeline, for a user whose home is `me`.
+fn numbers(d: &Path, name: &str) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
+    command
+        .args(["numbers", "--json", "--file"])
+        .arg(d.join(format!("shop/.pipeflows/{name}.json")))
+        .env("PIPEFLOWS_HOME", d.join("home"))
+        .env("HOME", d.join("me"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("XDG_DATA_HOME");
+    serde_json::from_slice(&command.output().unwrap().stdout).unwrap()
+}
+
+#[test]
+fn prices_come_from_all_agents_and_outlive_their_conversations() {
+    let d = folder("prices");
+    make_repo(&d);
+    let agent = json!({"id": "a", "title": "A", "kind": "agent", "needs": ["input"], "gives": "x", "do": "work"});
+    let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "y"});
+    for (name, steps) in [("inner", json!([agent])), ("outer", json!([agent, call]))] {
+        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps});
+        let file = d.join(format!("shop/.pipeflows/{name}.json"));
+        fs::write(file, p.to_string()).unwrap();
+    }
+    let _agents = Agents(&d);
+    let answers = json!([{"usd": 1, "written": 10}, {"usd": 2, "written": 20}]);
+    let mut service = serve_agents(&d, answers);
+    let (_, out, _) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    let id = out.trim();
+    job(&d, id, "done");
+    service.end("-TERM");
+
+    // OpenCode knows its conversations by folder and time only. This one began in the last step.
+    let file = d.join(format!("home/jobs/{id}.json"));
+    let mut outer: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let end = outer["since"].as_f64().unwrap();
+    fs::create_dir_all(d.join("me/.local/share/opencode")).unwrap();
+    let db = rusqlite::Connection::open(d.join("me/.local/share/opencode/opencode.db")).unwrap();
+    db.execute_batch("create table session_v2 (directory, cost, tokens_output, tokens_reasoning, model, time_created)").unwrap();
+    let work = d.join("home/work").join(id).display().to_string();
+    let row = (
+        &work,
+        0.5,
+        5,
+        2,
+        r#"{"id": "gpt-x"}"#,
+        (end * 1000.0) as i64,
+    );
+    let insert = "insert into session_v2 values (?1, ?2, ?3, ?4, ?5, ?6)";
+    db.execute(insert, row).unwrap();
+    // A model whose price it does not know, and another folder.
+    let row = (&work, 0.0, 100, 0, None::<&str>, (end * 1000.0) as i64);
+    db.execute(insert, row).unwrap();
+    db.execute(insert, ("/elsewhere", 9.0, 9, 9, "", (end * 1000.0) as i64))
+        .unwrap();
+    // The user has begun a new conversation in the tab, and that had a subagent. Its last line is not whole.
+    let name = work.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let talks = d.join("me/.claude/projects").join(name);
+    let said = |id: &str, model: &str, written: u64| {
+        let message = json!({"id": id, "model": model, "usage": {"output_tokens": written}});
+        json!({"type": "assistant", "timestamp": "2999-01-01T00:00:00.000Z", "message": message})
+            .to_string()
+    };
+    let cost = r#"{"type":"cost-state","totalCostUSD":0.25}"#;
+    let answer = said("1", "claude-y", 1000);
+    let text = format!("{answer}\n{answer}\n{cost}\n{{\"usage\"");
+    fs::write(talks.join("by-hand.jsonl"), text).unwrap();
+    let deep = talks.join("by-hand/subagents/more");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("agent-1.jsonl"), said("2", "<synthetic>", 7)).unwrap();
+
+    let look = || {
+        let (outer, inner) = (numbers(&d, "outer"), numbers(&d, "inner"));
+        assert_eq!((&outer["usd"], &outer["priced"]), (&json!(3.75), &json!(1)));
+        let of = |n: &Value, i: usize| {
+            ["usd", "written", "models"].map(|field| n["steps"][i][field].clone())
+        };
+        assert_eq!(
+            of(&outer, 0),
+            [json!(1.0), json!(10.0), json!(["claude-x"])]
+        );
+        assert_eq!(of(&outer, 1), [json!(2.75), json!(null), json!([])]);
+        let models = json!(["claude-x", "claude-y", "gpt-x"]);
+        assert_eq!(of(&inner, 0), [json!(2.75), json!(1134.0), models]);
+        assert_eq!(outer["steps"][0]["share"], json!(1.0 / 3.75));
+    };
+    look();
+
+    // The service keeps the prices of a job that has been over for a moment.
+    outer["since"] = json!(end - 60.0);
+    fs::write(&file, outer.to_string()).unwrap();
+    let _service = serve_fakes(&d);
+    until("the prices are kept", || {
+        let kept = d.join(format!("home/prices/{id}.json"));
+        kept.exists().then_some(())
+    });
+    fs::remove_dir_all(d.join("me")).unwrap();
+    look();
 }

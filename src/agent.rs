@@ -397,13 +397,18 @@ fn is_kept(session: &str) -> bool {
     if session.is_empty() {
         return false;
     }
+    let projects = fs::read_dir(claude_projects());
+    let mut projects = projects.into_iter().flatten().flatten();
+    projects.any(|p| p.path().join(format!("{session}.jsonl")).exists())
+}
+
+/// Where Claude Code keeps its conversations, in one folder for each folder where it worked.
+pub fn claude_projects() -> PathBuf {
     let folder = std::env::var_os("CLAUDE_CONFIG_DIR").map_or_else(
         || std::env::home_dir().unwrap_or_default().join(".claude"),
         PathBuf::from,
     );
-    let projects = fs::read_dir(folder.join("projects"));
-    let mut projects = projects.into_iter().flatten().flatten();
-    projects.any(|p| p.path().join(format!("{session}.jsonl")).exists())
+    folder.join("projects")
 }
 
 /// A random UUID, as Claude Code wants it for a new conversation.

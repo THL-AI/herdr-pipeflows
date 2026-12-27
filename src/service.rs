@@ -5,7 +5,7 @@ use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
 use crate::job::{Job, Outcome, Run, Status, clip, now};
 use crate::json::{has, list, text, texts};
-use crate::{card, copy, folders, herdr, job, json, state};
+use crate::{card, copy, folders, herdr, job, json, prices, state};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 static ENDING: AtomicBool = AtomicBool::new(false);
 
 const TICK: Duration = Duration::from_millis(500);
+
+/// How often the prices of jobs that are over are kept. Agents delete a conversation after weeks.
+const KEEP: Duration = Duration::from_secs(600);
 
 /// The numbers of INTERFACE.md, "Settings".
 #[derive(Clone, Copy)]
@@ -74,6 +77,13 @@ pub fn serve() -> Result<String, String> {
         // SAFETY: all that the handler does is to set an atomic.
         unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
     }
+    // Beside the work, as it may read a lot. It ends with the service.
+    std::thread::spawn(|| {
+        loop {
+            prices::keep();
+            std::thread::sleep(KEEP);
+        }
+    });
     let mut result = service.tick(Duration::ZERO, true);
     while result.is_ok() && !ENDING.load(Ordering::Relaxed) {
         result = service.tick(TICK, true);
@@ -310,6 +320,7 @@ impl Service {
                         start: child.created,
                         end: child.since,
                         waited: child.waited(&self.jobs),
+                        session: String::new(),
                     });
                     if child.refused.is_none() {
                         let briefs = child.gives_back().into_iter();
@@ -534,6 +545,8 @@ impl Service {
         {
             let _ = log.write_all(screen.as_bytes());
         }
+        let session = job.tabs.get(step).map(|t| t.session.clone());
+        let session = session.unwrap_or_default();
         let step = step.to_string();
         if let Some(files) = copy::changed(&job.root) {
             self.top(job).files = files;
@@ -545,6 +558,7 @@ impl Service {
             start: job.begun,
             end: now(),
             waited: job.held,
+            session,
         });
     }
 

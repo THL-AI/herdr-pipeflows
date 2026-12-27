@@ -108,6 +108,8 @@ pub struct Run {
     pub end: f64,
     /// How much of this it has waited for the user.
     pub waited: f64,
+    /// The conversation of claude; "" when something else did the step.
+    pub session: String,
 }
 
 /// Where the agent of a step is, or was.
