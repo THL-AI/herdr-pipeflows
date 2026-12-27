@@ -424,9 +424,11 @@ class Test(unittest.TestCase):
     def test_the_limit_is_not_a_failure(self):
         self.settings(limitMinutes=0.05)
         id = self.begin(ONLY, answers=[{"limit": 1}, {}])
-        self.assertGreater(self.until(lambda s: s["until"]), time.time() - 1)
+        until = self.until(lambda s: s["until"])
+        self.assertGreater(until, time.time() - 1)
         self.assertEqual(self.job(id, "queued", "working", "done")["tries"], {})
         self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["limit", "done"])
+        self.assertGreater(time.time(), until, "nothing starts before")
         self.assertTrue(self.calls()[1]["same"])
 
     def test_who_does_a_step(self):
