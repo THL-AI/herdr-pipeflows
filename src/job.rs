@@ -1,10 +1,10 @@
 //! A job: what `start` makes, the service moves on, and `jobs/<id>.json` keeps.
 
 use crate::json::{has, list, pairs, text, texts};
-use crate::{folders, inbox, pipeline};
+use crate::{folders, inbox, pipeline, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +22,17 @@ pub enum Status {
     Done,
     /// By the user.
     Cancelled,
+}
+
+/// Who has started a job.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    #[default]
+    User,
+    Hook,
+    /// It pulled the hook.
+    Timer,
 }
 
 /// The steps are those of the file when the job was started, so a change of the file does not touch it.
@@ -46,9 +57,12 @@ pub struct Job {
     pub parent: Option<String>,
     /// The job that the user started: itself, or the first of those that called.
     pub root: String,
-    /// It, or the first of those that called it, was started by a hook and not by the user.
+    /// Who has started it, or the first of those that called it.
     #[serde(default)]
-    pub by_hook: bool,
+    pub by: By,
+    /// A command or an agent of it has pulled a hook.
+    #[serde(default)]
+    pub has_pulled: bool,
     /// Id of a step -> id of the job that it called.
     pub children: BTreeMap<String, String>,
     pub status: Status,
@@ -89,8 +103,13 @@ pub struct Job {
     pub reply: String,
     /// The last run of its step broke off after the agent had got its work.
     pub interrupted: bool,
-    /// Id of a step -> how often it has sent back.
-    pub tries: BTreeMap<String, u64>,
+    /// Id of a step -> how often it has failed by itself since the last "no" or "try again" of the user.
+    /// Only this is compared with `back.max`. How often it has sent back in all: `sent_back`.
+    #[serde(default)]
+    pub rounds: BTreeMap<String, u64>,
+    /// Ids of the steps that have sent back and were not reached again yet.
+    #[serde(default)]
+    pub unreached: BTreeSet<String>,
     /// Each time that something was to go back: `from` and `to` (ids of steps), `why`, `at`, and whether that was `by_user`.
     /// `to` is null when it was once too often and the user was asked instead.
     pub returns: Vec<Value>,
@@ -194,8 +213,8 @@ pub struct Start<'a> {
     pub text: &'a str,
     /// What it is called. Without it: the first line of its first input.
     pub title: &'a str,
-    /// A hook may give more than the pipeline takes.
-    pub by_hook: bool,
+    /// A hook may give more than the pipeline takes, and a timer less.
+    pub by: By,
 }
 
 /// `pipeflows start`: puts a whole job into the inbox, so nothing can refuse it later. Returns its id.
@@ -220,8 +239,16 @@ pub fn make(o: &Start) -> Result<Job, String> {
     let results = given(&p, from, o)?;
     let first = pipeline::inputs(&p)[0].0;
     let about = text(&p, "about");
+    // What a timer gives is the same each time. The day tells its jobs apart.
+    let dated = if o.by == By::Timer && has(&p, "input") {
+        let about: String = about.chars().take(70).collect();
+        format!("{about} · {}", timers::today())
+    } else {
+        String::new()
+    };
     let title = [
         o.title,
+        &dated,
         o.text,
         results.get(first).map_or("", String::as_str),
         about,
@@ -235,7 +262,7 @@ pub fn make(o: &Start) -> Result<Job, String> {
     let id = new_id(text(&p, "name"));
     let mut job = new(id, &file, &p, title, results)?;
     (job.at, job.from) = (from, from);
-    job.by_hook = o.by_hook;
+    job.by = o.by;
     job.line_up(&p);
     Ok(job)
 }
@@ -254,7 +281,7 @@ pub fn call(caller: &Job, id: String) -> Result<Job, String> {
     let mut job = new(id, &file, &p, caller.title.clone(), results.collect())?;
     job.parent = Some(caller.id.clone());
     job.root = caller.root.clone();
-    job.by_hook = caller.by_hook;
+    job.by = caller.by;
     job.mcp &= caller.mcp;
     // Its first step has to know why the work is done once more.
     job.feedback = caller.feedback.clone();
@@ -302,7 +329,8 @@ fn new(
         gives: texts(p, "gives").into_iter().map(String::from).collect(),
         on: list(p, "on").to_vec(),
         parent: None,
-        by_hook: false,
+        by: By::User,
+        has_pulled: false,
         children: BTreeMap::new(),
         status: Status::Queued,
         at: 0,
@@ -324,7 +352,8 @@ fn new(
         feedback: String::new(),
         reply: String::new(),
         interrupted: false,
-        tries: BTreeMap::new(),
+        rounds: BTreeMap::new(),
+        unreached: BTreeSet::new(),
         returns: vec![],
         last_return: None,
         refused: None,
@@ -459,9 +488,33 @@ impl Job {
         self.refused.is_some() || last.is_some_and(|s| self.has_failed(s))
     }
 
+    /// Whether a timer has looked and there was nothing to do: only commands ran, all went well, and nobody was told anything.
+    pub fn found_nothing(&self) -> bool {
+        let is_command = |s: &Value| has(s, "run");
+        let is_fine = |r: &Run| [Outcome::Done, Outcome::Stopped].contains(&r.outcome);
+        let is_last = |e: &Value| e["when"] == "done" || e["when"] == "ended";
+        self.by == By::Timer
+            && self.parent.is_none()
+            && self.status == Status::Done
+            && self.cards == 0
+            && !self.has_pulled
+            && self.steps.iter().all(is_command)
+            && self.runs.iter().all(is_fine)
+            && !self.on.iter().any(is_last)
+    }
+
     /// Whether the agent in this tab has got the work of the current run.
     pub fn has_its_work(&self, tab: &Tab) -> bool {
         tab.told == self.ticket
+    }
+
+    /// Id of a step -> how often it has sent back, for whatever reason, with the times when the user was asked instead.
+    pub fn sent_back(&self) -> BTreeMap<&str, u64> {
+        let mut times = BTreeMap::new();
+        for back in &self.returns {
+            *times.entry(text(back, "from")).or_default() += 1;
+        }
+        times
     }
 
     /// Whether an agent has got the work of its step. It may have handed in already.
@@ -471,14 +524,9 @@ impl Job {
     }
 
     /// Takes away the results of the steps after the one with this index, and what the user would read about them.
-    /// A step that has not run may give the same name as an earlier one, whose result stays.
     pub fn forget_after(&mut self, to: usize) {
-        let (before, after) = self.steps.split_at(to + 1);
-        let gives = |steps: &[Value], name: &str| steps.iter().any(|s| text(s, "gives") == name);
-        self.results.retain(|name, _| match self.givers.get(name) {
-            Some(id) => before.iter().any(|s| text(s, "id") == id),
-            None => gives(before, name) || !gives(after, name),
-        });
+        self.results
+            .retain(|name, _| pipeline::stays(&self.steps, to, name, self.givers.get(name)));
         self.briefs
             .retain(|name, _| self.results.contains_key(name));
     }
@@ -590,7 +638,7 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
     let mut out = BTreeMap::new();
     for (name, value) in &o.set {
         if !names.contains(name) {
-            if o.by_hook {
+            if o.by != By::User {
                 continue;
             }
             let names = names.join(", ");
@@ -599,6 +647,10 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
         if out.insert(name.to_string(), value.to_string()).is_some() {
             return Err(format!("{name} is given twice"));
         }
+    }
+    if o.by == By::Timer && has(p, "input") {
+        let text = || "(started by a timer)".into();
+        out.entry("input".into()).or_insert_with(text);
     }
     if from == 0 {
         if !o.text.is_empty() && out.insert(names[0].into(), o.text.into()).is_some() {

@@ -761,6 +761,111 @@ fn a_failure_goes_up_to_the_first_that_has_a_way() {
     assert_eq!(j["loop"]["why"], "look: failed. it is red");
 }
 
+/// A "no" and a "try again" start the count anew that is compared with `max`. What the state shows goes on.
+#[test]
+fn a_no_in_a_called_pipeline_does_not_count_towards_max() {
+    let d = folder("no-is-no-round");
+    let _service = serve(&d);
+    let mut ask = step("ask", json!({"kind": "human", "ask": "Good?"}));
+    ask.as_object_mut().unwrap().remove("run");
+    let look = step("look", json!({"run": "exit 1"}));
+    let back = json!({"back": {"to": "make", "max": 1}});
+    let id = start_first(
+        &d,
+        &[
+            ("top", json!([step("make", json!({})), call("sub", back)])),
+            ("sub", json!([ask, look])),
+        ],
+    );
+    let mut answered = Value::Null;
+    // Waits for the next card, looks at its job and at the number of times shown, and answers it.
+    let mut pick = |question: &str, times: u64, choice: &str| {
+        let (card, j) = until(question, || {
+            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+            let state: Value = serde_json::from_str(&state).unwrap();
+            let card = state["cards"].get(0)?.clone();
+            let mut jobs = state["jobs"].as_array().unwrap().iter();
+            let j = jobs.find(|j| j["id"] == *id)?.clone();
+            (json!([card["job"], card["id"]]) != answered).then_some((card, j))
+        });
+        assert_eq!(card["ask"], question);
+        if times == 0 {
+            assert_eq!((&j["tries"], &j["loop"]), (&json!({}), &Value::Null));
+        } else {
+            assert_eq!(j["tries"], json!({"sub": times}));
+            assert_eq!(j["loop"]["times"], times);
+        }
+        answered = json!([card["job"], card["id"]]);
+        let of = card["job"].as_str().unwrap();
+        let (code, _, err) = run(&d, &["answer", of, &card["id"].to_string(), choice]);
+        assert_eq!(code, 0, "{err}");
+    };
+    pick("Good?", 0, "no");
+    pick("Good?", 1, "yes");
+    // The first failure went back by itself, the second one asks.
+    pick("Good?", 2, "yes");
+    pick("sub failed 2 times. Try once more?", 3, "again");
+    pick("Good?", 3, "yes");
+    pick("Good?", 4, "yes");
+    pick("sub failed 2 times. Try once more?", 5, "cancel");
+}
+
+/// `back` marks only a step that was not reached again since it has sent back, whatever happened to its counts.
+#[test]
+fn a_step_is_marked_until_it_is_reached_again() {
+    let d = folder("marks");
+    let _service = serve(&d);
+    let wait = "until [ -e ../go ]; do sleep 0.02; done; rm ../go";
+    let review = json!({"run": "[ -e ../good ]", "back": {"to": "make", "max": 1}});
+    let mut ok = step(
+        "ok",
+        json!({"kind": "human", "ask": "Good?", "back": {"to": "make", "max": 1}}),
+    );
+    ok.as_object_mut().unwrap().remove("run");
+    let make = step("make", json!({"run": wait}));
+    let id = start_first(&d, &[("p", json!([make, step("review", review), ok]))]);
+    let work = d.join("home/work");
+    let go = || fs::write(work.join("go"), "").unwrap();
+    // Waits until `make` runs after so many returns.
+    let marks = |returns: u64| {
+        until(&format!("make runs after {returns} returns"), || {
+            let j = job(&d, &id, "working");
+            let tries = j["tries"].as_object().unwrap().values();
+            let sum: u64 = tries.map(|n| n.as_u64().unwrap()).sum();
+            (j["at"] == 0 && sum == returns).then(|| j["states"].clone())
+        })
+    };
+    let answer = |question: &str, choice: &str| {
+        let card = until(question, || {
+            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+            let state: Value = serde_json::from_str(&state).unwrap();
+            let card = state["cards"].get(0)?.clone();
+            (card["ask"] == question).then_some(card)
+        });
+        let (code, _, err) = run(&d, &["answer", &id, &card["id"].to_string(), choice]);
+        assert_eq!(code, 0, "{err}");
+    };
+    assert_eq!(marks(0), json!(["run", "", ""]));
+    go();
+    assert_eq!(marks(1), json!(["run", "back", ""]));
+    fs::write(work.join("good"), "").unwrap();
+    go();
+    answer("Good?", "no");
+    // `review` was reached again and has passed.
+    assert_eq!(marks(2), json!(["run", "", "back"]));
+    fs::remove_file(work.join("good")).unwrap();
+    go();
+    // `ok` was not reached since the "no".
+    assert_eq!(marks(3), json!(["run", "back", "back"]));
+    go();
+    let question = "review failed 2 times. Try once more?";
+    job(&d, &id, "waiting");
+    fs::write(work.join("good"), "").unwrap();
+    answer(question, "again");
+    answer("Good?", "no");
+    assert_eq!(marks(5), json!(["run", "", "back"]));
+}
+
 /// A case may be called like the way of a failure, and a job may go back to before the step where it was started.
 #[test]
 fn a_case_called_else_and_a_way_back_before_the_start() {
@@ -1956,4 +2061,88 @@ fn a_single_pipeline_with_hooks_and_a_caller() {
             && count("A hook started after from a") == 3;
         (is_all && log() == "done\ndone\nstarted\ndone\n").then_some(())
     });
+}
+
+/// What the exam does not try of timers: the switch outlives the service, a changed timer waits for its next time,
+/// and nothing is pulled while all is stopped or the project is closed.
+#[test]
+fn a_timer_that_was_changed_stopped_and_deleted() {
+    let d = folder("timers");
+    make_repo(&d);
+    let file = "shop/.pipeflows/timers.json";
+    let command = format!("echo x >> '{}'; false", d.join("log").display());
+    let step = step("a", json!({"run": command, "else": "end"}));
+    let p = json!({"name": "p", "about": "Looks", "input": "x", "steps": [step]});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let ok = |args: &[&str]| {
+        let (code, out, err) = run(&d, args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        out
+    };
+    let pulls = || fs::read_to_string(d.join("log")).unwrap_or_default().len() / 2;
+    let timer = |what: &str, test: &dyn Fn(&Value) -> bool| {
+        until(what, || {
+            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+            let state: Value = serde_json::from_str(&state).unwrap();
+            state["timetable"].get(0).filter(|t| test(t)).cloned()
+        })
+    };
+    let mut service = serve(&d);
+    ok(&[
+        "timer-save",
+        "--file",
+        file,
+        "on",
+        r#"{"every": "1h", "hook": "p"}"#,
+    ]);
+    let first = timer("it pulls at once", &|t| t["last"].is_number());
+    until("its job runs", || (pulls() == 1).then_some(()));
+    let about = until("one that failed stays", || {
+        let state = fs::read_to_string(d.join("home/state.json")).ok()?;
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let job = &state["jobs"][0];
+        (job["status"] == "done").then(|| job["title"].as_str().unwrap().to_string())
+    });
+    assert!(about.starts_with("Looks · "), "{about}");
+    assert!(feed(&d, "plain").contains(&"The timer started p from a".to_string()));
+
+    let id = first["id"].as_str().unwrap();
+    let other = r#"{"every": "2h", "hook": "p"}"#;
+    ok(&["timer-save", "--file", file, "--instead", id, "on", other]);
+    let second = timer("it is still on", &|t| t["every"] == "2h" && t["on"] == true);
+    assert_eq!(second["last"], Value::Null);
+    assert!(second["next"].as_f64() > first["next"].as_f64());
+    let (code, _, err) = run(
+        &d,
+        &["timer-save", "--file", file, "--instead", id, "on", other],
+    );
+    assert_eq!((code, err.contains("no such timer")), (1, true), "{err}");
+
+    // Off and on again would pull at once, but not while all is stopped, and not in a project that is closed.
+    let id = second["id"].as_str().unwrap();
+    service.end("-TERM");
+    let service = serve(&d);
+    assert!(ok(&["timers"]).contains(&format!("{id}  on   shop  every 2 h  → p")));
+    ok(&["stop"]);
+    ok(&["timer", id, "off"]);
+    ok(&["timer", id, "on"]);
+    timer("it is due", &|t| {
+        t["next"].as_f64() < second["next"].as_f64() && t["on"] == true
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(pulls(), 1);
+    fs::write(d.join("home/open.json"), "[]").unwrap();
+    ok(&["continue"]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(pulls(), 1);
+    fs::remove_file(d.join("home/open.json")).unwrap();
+    until("it makes up for that once", || (pulls() == 2).then_some(()));
+
+    ok(&["timer-delete", id]);
+    assert_eq!(fs::read_to_string(d.join(file)).unwrap(), "[]\n");
+    until("nothing is kept of it", || {
+        (fs::read_to_string(d.join("home/timers.json")).unwrap() == "{}\n").then_some(())
+    });
+    drop(service);
+    assert_eq!(pulls(), 2);
 }

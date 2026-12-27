@@ -78,7 +78,7 @@ pub fn repo_of(file: &Path) -> Result<(String, String), String> {
 }
 
 /// The folders with pipelines that were checked at some time.
-fn known() -> Result<Vec<String>, String> {
+pub fn known() -> Result<Vec<String>, String> {
     let file = home().join("projects.json");
     let wrong = |e: String| format!("{}: {e}", file.display());
     match std::fs::read_to_string(&file) {

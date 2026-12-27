@@ -31,6 +31,11 @@ pipeflows start --file FILE [--from STEP] [--set NAME=TEXT]... [TEXT]
                                begins a job and prints its id; TEXT is the first input, and after -- it may begin with a dash
 pipeflows hook NAME [--repo FOLDER] [--set NAME=TEXT]... [--title TITLE]
                                starts every pipeline of the project that listens to this hook
+pipeflows timers               the timers of all known projects, for people
+pipeflows timer ID on|off      a timer is off until you turn it on, on each computer
+pipeflows timer-save --file FILE [--instead ID] on|off JSON
+                               writes a timer into the timers.json beside this file, a new one or in place of another
+pipeflows timer-delete ID      takes a timer out of its file
 pipeflows status               what the service does, for people
 pipeflows doctor               whether all is there that the jobs need, and Herdr does what we ask of it
 pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
@@ -108,8 +113,21 @@ fn main() -> ExitCode {
             Ok(ticket) => inbox::plan(job, ticket),
             Err(_) => return wrong_usage(),
         },
-        // Known, so that they are refused and not called wrong usage.
-        ["timer", _, "on" | "off"] => Err("this version cannot turn on a timer yet".into()),
+        ["timers"] => timers::for_people(),
+        ["timer", id, what @ ("on" | "off")] => inbox::timer(id, what == "on"),
+        ["timer-save", "--file", file, what @ ("on" | "off"), timer] => {
+            inbox::timer_save(Path::new(file), None, what == "on", timer)
+        }
+        [
+            "timer-save",
+            "--file",
+            file,
+            "--instead",
+            id,
+            what @ ("on" | "off"),
+            timer,
+        ] => inbox::timer_save(Path::new(file), Some(id), what == "on", timer),
+        ["timer-delete", id] => inbox::timer_delete(id),
         ["check", file] => check::check(Path::new(file)),
         ["list"] => folders::list(),
         ["unseen", "--file", file] => folders::unseen(Path::new(file)),
