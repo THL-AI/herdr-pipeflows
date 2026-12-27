@@ -6,7 +6,7 @@ use help::{command, folder, pipeline, run};
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -452,6 +452,11 @@ fn a_service_that_is_killed_while_a_job_ends_loses_no_work() {
 /// A service whose git hangs in `diff`, `status`, `remove` (of a worktree) or `make` (before it makes one) while there is a file `hang-diff` and so on.
 /// It makes a file `hangs-diff` then. `remove` deletes a file of the copy before that.
 fn serve_with_slow_git(d: &Path) -> Service {
+    serve_with(d, &[("PATH", &slow_git(d))])
+}
+
+/// Makes that git. Returns the PATH where it comes first.
+fn slow_git(d: &Path) -> PathBuf {
     let real = in_shop(d, "command -v git");
     let script = format!(
         r#"#!/bin/bash
@@ -469,8 +474,7 @@ fn serve_with_slow_git(d: &Path) -> Service {
     fs::create_dir_all(&bin).unwrap();
     fs::write(bin.join("git"), script).unwrap();
     fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    serve_with(d, &[("PATH", Path::new(&path))])
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()).into()
 }
 
 /// The service takes a command and writes its state, long before git gives up.
@@ -644,6 +648,71 @@ fn what_a_hook_starts_waits_until_the_copy_of_the_job_before_it_is_cleared_up() 
         if name == "next" {
             assert_eq!(printed(&d, j["id"].as_str().unwrap(), "001-a"), "two\n");
         }
+    }
+}
+
+/// The same when an agent pulls the hook, in the job that the user started or in a called pipeline.
+#[test]
+fn what_an_agent_starts_by_a_hook_waits_for_the_copy_too() {
+    for first in ["work", "outer"] {
+        let d = folder(&format!("slow-next-{first}"));
+        let _agents = Agents(&d);
+        make_repo(&d);
+        let pull = format!(
+            "git checkout -q -b feat && echo two > a.txt && git commit -qam two && {} hook next --set input=feat",
+            env!("CARGO_BIN_EXE_pipeflows")
+        );
+        make_fakes(&d, json!([{"sh": pull}]));
+        let write = |name: &str, step: Value| {
+            let p = json!({"name": name, "about": "x", "input": "x", "steps": [step]});
+            let file = d.join(format!("shop/.pipeflows/{name}.json"));
+            fs::write(file, p.to_string()).unwrap();
+        };
+        write("work", by_agent("a", "x", json!({})));
+        write("outer", call("work", json!({})));
+        let run_it = "git checkout -q \"$IN_INPUT\" && cat a.txt";
+        write("next", step("a", json!({"run": run_it})));
+        // Hooks are only for the projects that it knows.
+        let (code, _, err) = run(&d, &["check", "shop/.pipeflows/work.json"]);
+        assert_eq!(code, 0, "{err}");
+        fs::write(d.join("hang-remove"), "").unwrap();
+        let _service = serve_fakes(&d, &[("PATH", &slow_git(&d))]);
+        let file = format!("shop/.pipeflows/{first}.json");
+        let (code, id, err) = run(&d, &["start", "--file", &file, "it"]);
+        assert_eq!(code, 0, "{err}");
+        let id = id.trim();
+        until("git hangs", || {
+            d.join("hangs-remove").exists().then_some(())
+        });
+        is_awake(&d); // there is a free place now
+
+        let text = fs::read_to_string(d.join("home/state.json")).unwrap();
+        let state: Value = serde_json::from_str(&text).unwrap();
+        let find = |list: &str, key: &str, value: &str| {
+            let mut all = state[list].as_array().unwrap().iter();
+            let found = all.find(|x| x[key] == value).cloned();
+            found.unwrap_or_else(|| panic!("no {value} in {text}"))
+        };
+        let next = find("jobs", "pipeline", "next");
+        let expected = (
+            &json!("queued"),
+            &json!("waits until the copy of it is cleared up"),
+        );
+        assert_eq!((&next["status"], &next["note"]), expected);
+        assert_eq!(state["cards"], json!([]));
+        // The feed names the job of the agent, not the one that called it.
+        let agent = find("jobs", "pipeline", "work");
+        assert_eq!(agent["id"] == id, first == "work");
+        let pulled = find("feed", "text", "The hook next starts next");
+        assert_eq!(
+            (&pulled["job"], &pulled["title"]),
+            (&agent["id"], &agent["title"])
+        );
+
+        fs::remove_file(d.join("hang-remove")).unwrap();
+        let next = next["id"].as_str().unwrap();
+        job(&d, next, "done");
+        assert_eq!(printed(&d, next, "001-a"), "two\n");
     }
 }
 
@@ -1283,6 +1352,11 @@ fn a_cancel_waits_until_the_command_of_a_called_pipeline_has_ended() {
 
 /// The stand-ins of the exam for claude and Herdr. `answers` is what claude does, one for each message that it gets.
 fn serve_agents(d: &Path, answers: Value) -> Service {
+    make_fakes(d, answers);
+    serve_fakes(d, &[])
+}
+
+fn make_fakes(d: &Path, answers: Value) {
     let exam = concat!(env!("CARGO_MANIFEST_DIR"), "/exam");
     let write = "import os, sys; from fakes import FAKE, HERDR\nfor name, text in ('claude', FAKE), ('hc', HERDR):\n  open(name, 'w').write(text); os.chmod(name, 0o755)";
     let mut python = Command::new("python3");
@@ -1291,22 +1365,20 @@ fn serve_agents(d: &Path, answers: Value) -> Service {
     fs::write(d.join("queue.json"), answers.to_string()).unwrap();
     let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 3}"#;
     fs::write(d.join("home/settings.json"), settings).unwrap();
-    serve_fakes(d)
 }
 
-fn serve_fakes(d: &Path) -> Service {
+/// A service that uses these, with more variables.
+fn serve_fakes(d: &Path, more: &[(&str, &Path)]) -> Service {
     let pipeflows = Path::new(env!("CARGO_BIN_EXE_pipeflows"));
-    serve_with(
-        d,
-        &[
-            ("FAKE", d),
-            ("HOME", &d.join("me")),
-            ("PIPEFLOWS_HC", &d.join("hc")),
-            ("PIPEFLOWS_APP", Path::new("true")),
-            ("PIPEFLOWS_CLAUDE", &d.join("claude")),
-            ("PIPEFLOWS_COMMAND", pipeflows),
-        ],
-    )
+    let fakes: [(&str, &Path); 6] = [
+        ("FAKE", d),
+        ("HOME", &d.join("me")),
+        ("PIPEFLOWS_HC", &d.join("hc")),
+        ("PIPEFLOWS_APP", Path::new("true")),
+        ("PIPEFLOWS_CLAUDE", &d.join("claude")),
+        ("PIPEFLOWS_COMMAND", pipeflows),
+    ];
+    serve_with(d, &[&fakes, more].concat())
 }
 
 fn start_agent(d: &Path, inputs: &[&str]) -> String {
@@ -1378,7 +1450,7 @@ fn an_agent_that_a_crash_left_behind_is_replaced_and_not_doubled() {
     let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     saved["tabs"] = json!({});
     fs::write(&file, saved.to_string()).unwrap();
-    let _service = serve_fakes(&d);
+    let _service = serve_fakes(&d, &[]);
     job(&d, &id, "done");
     let agents = agents(&d);
     assert_eq!((told(&d).len(), agents.len()), (2, 2));
@@ -1456,7 +1528,7 @@ fn cancel_below(test: &str, can_interrupt: bool) {
         assert_ne!(hc, broken);
         fs::write(d.join("hc"), broken).unwrap();
     }
-    let _service = serve_fakes(&d);
+    let _service = serve_fakes(&d, &[]);
     let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
     assert_eq!(code, 0, "{err}");
     let id = out.trim();
@@ -1638,7 +1710,7 @@ fn a_cancel_of_a_called_pipeline_outlives_the_service() {
     let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     saved["refused"] = json!({"why": "x", "short": "x", "by_user": true});
     fs::write(&file, saved.to_string()).unwrap();
-    let _service = serve_fakes(&d);
+    let _service = serve_fakes(&d, &[]);
     job(&d, &child, "cancelled");
     job(&d, id, "waiting");
     std::thread::sleep(Duration::from_secs(6));
@@ -1694,7 +1766,7 @@ fn the_limit_outlives_the_service() {
         (j["note"] == "waits for the limit").then_some(())
     });
     service.end("-TERM");
-    let _service = serve_fakes(&d);
+    let _service = serve_fakes(&d, &[]);
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(job(&d, &id, "queued")["note"], "waits for the limit");
     assert_eq!(told(&d).len(), 1);
@@ -1726,7 +1798,7 @@ fn a_stopped_agent_goes_on_in_its_conversation_and_stopped_outlives_the_service(
             assert_eq!(job(&d, &id, "stopped")["note"], "stopped by you");
             service.end("-TERM");
         }
-        let _service = serve_fakes(&d);
+        let _service = serve_fakes(&d, &[]);
         let j = job(&d, &id, "stopped");
         assert_eq!(j["results"][0]["outcome"], "stopped");
         let new = start(&d, &["true"], &["x"]);
@@ -1966,7 +2038,7 @@ fn a_talk_can_be_stopped_and_cancelled() {
             service.end("-KILL");
         }
         assert_eq!(run(&d, &["stop"]).0, 0);
-        let _service = is_down.then(|| serve_fakes(&d));
+        let _service = is_down.then(|| serve_fakes(&d, &[]));
         job(&d, id, "stopped");
         let cards = || {
             let state = fs::read_to_string(d.join("home/state.json")).unwrap();
@@ -2027,7 +2099,7 @@ fn a_talk_takes_no_place_and_what_was_tried_is_closed_with_the_job() {
     service.end("-TERM");
     let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 0.2, "silentMinutes": 0.005, "stepMinutes": 0.005}"#;
     fs::write(d.join("home/settings.json"), settings).unwrap();
-    let _service = serve_fakes(&d);
+    let _service = serve_fakes(&d, &[]);
     let other = start(&d, &["true"], &["x"]);
     job(&d, &other, "done");
     std::thread::sleep(Duration::from_secs(1));
@@ -2190,7 +2262,7 @@ fn prices_come_from_all_agents_and_outlive_their_conversations() {
     // The service keeps the prices of a job that has been over for a moment.
     outer["since"] = json!(end - 60.0);
     fs::write(&file, outer.to_string()).unwrap();
-    let _service = serve_fakes(&d);
+    let _service = serve_fakes(&d, &[]);
     until("the prices are kept", || {
         let kept = d.join(format!("home/prices/{id}.json"));
         kept.exists().then_some(())
