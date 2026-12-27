@@ -203,10 +203,11 @@ pub fn close(addresses: &[&str]) -> bool {
 }
 
 /// What a space and a tab are called. Names belong to the window: while it is closed this fails, and they stay as Herdr makes them.
+/// The window has to see the tab first, so this takes a moment.
 /// A program that ends right after this has to wait for the thread.
 pub fn name(space: String, title: String, tab: String, step: String) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500)); // the window has to see the tab first
+        std::thread::sleep(Duration::from_millis(1500));
         let _ = rename("space", &space, &title);
         let _ = rename("tab", &tab, &step);
     })

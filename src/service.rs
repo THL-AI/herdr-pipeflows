@@ -3,9 +3,10 @@
 use crate::agent::{Agent, Need, News};
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
-use crate::job::{Job, Outcome, Refusal, Run, Status, clip, now};
+use crate::job::{Job, Outcome, Refusal, Run, Status, Tab, clip, now};
 use crate::json::{has, list, text, texts};
 use crate::{card, copy, folders, herdr, job, json, pipeline, prices, state};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -41,7 +42,26 @@ pub struct Running {
     /// The last words of its agent.
     pub said: String,
     stop: Arc<AtomicBool>,
+    halt: Arc<AtomicBool>,
     go: Arc<AtomicBool>,
+}
+
+impl Running {
+    /// Stops the step, also when an agent does it. The news that the run is over comes when that is done.
+    fn halt(&self) {
+        self.halt.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What the next service has to know beside the jobs.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Control {
+    /// The user has stopped all work.
+    pub stopped: bool,
+    /// The subscription limit is reached: nothing starts before this time.
+    pub until: f64,
 }
 
 /// What the thread of a run says: the id of its job, its ticket, and the news.
@@ -54,8 +74,7 @@ struct Service {
     /// The jobs as they are on the disk.
     saved: BTreeMap<String, Job>,
     running: HashMap<String, Running>,
-    /// The subscription limit is reached: nothing starts before this time.
-    until: f64,
+    control: Control,
     feed: Vec<Value>,
     /// What stands in `state.json` but its time, and when it was written.
     shown: (Value, f64),
@@ -96,6 +115,10 @@ pub fn serve() -> Result<String, String> {
     result.and(service.save()).map(|()| String::new())
 }
 
+fn settings_file() -> PathBuf {
+    folders::home().join("settings.json")
+}
+
 /// From now on Ctrl-C and `kill` only set `ENDING`, so that there is time to clean up.
 pub fn end_by_signals() {
     extern "C" fn end(_: libc::c_int) {
@@ -108,7 +131,7 @@ pub fn end_by_signals() {
 }
 
 fn settings() -> Result<Settings, String> {
-    let file = folders::home().join("settings.json");
+    let file = settings_file();
     let all = json::read_or(&file, json!({}))?;
     let wrong = |what: &str| format!("{}: {what}", file.display());
     if !all.is_object() {
@@ -132,8 +155,7 @@ fn settings() -> Result<Settings, String> {
     })
 }
 
-/// What the next service has to know beside the jobs.
-fn control() -> PathBuf {
+fn control_file() -> PathBuf {
     folders::home().join("control.json")
 }
 
@@ -149,13 +171,14 @@ fn with_note(choice: &str, label: &str) -> Value {
 impl Service {
     fn load() -> Result<Service, String> {
         let feed = json::read_or(&folders::home().join("events.json"), json!([]))?;
-        let control = json::read_or(&control(), json!({}))?;
+        let control = json::read_or(&control_file(), json!({}))?;
+        let control: Control = serde_json::from_value(control)
+            .map_err(|e| format!("{}: {e}", control_file().display()))?;
         let mut jobs = state::jobs();
         state::retain_shown(&mut jobs);
         let saved = jobs.clone();
         let mut at_work = vec![];
-        let is_running = |j: &&mut Job| j.is_running() && !j.is_being_cancelled();
-        for job in jobs.values_mut().filter(is_running) {
+        for job in jobs.values_mut().filter(|j| j.is_running()) {
             let is_at_work = job.is_at_work();
             if is_at_work {
                 // Agents live in Herdr and not in the service: this one went on without it.
@@ -178,7 +201,7 @@ impl Service {
             jobs,
             saved,
             running: HashMap::new(),
-            until: control["until"].as_f64().unwrap_or(0.0),
+            control,
             feed: feed.as_array().cloned().unwrap_or_default(),
             shown: (Value::Null, 0.0),
             sender,
@@ -187,6 +210,10 @@ impl Service {
         for id in at_work {
             let job = service.jobs[&id].clone();
             service.run(&job);
+            if control.stopped || job.is_being_cancelled() {
+                // The service before this one had no time to stop it.
+                service.running[&id].halt();
+            }
         }
         Ok(service)
     }
@@ -229,10 +256,28 @@ impl Service {
     /// False: it is too early for this command, and it stays in the inbox.
     fn obey(&mut self, command: &Value) -> Result<bool, String> {
         let what = text(command, "cmd");
-        if what == "start" {
-            let job = serde_json::from_value(command["job"].clone()).map_err(|e| e.to_string())?;
-            self.begin(job);
-            return Ok(true);
+        match what {
+            "start" => {
+                let job = serde_json::from_value(command["job"].clone());
+                self.begin(job.map_err(|e| e.to_string())?);
+                return Ok(true);
+            }
+            "stop" => {
+                self.control.stopped = true;
+                self.running.values().for_each(Running::halt);
+                self.tell_all("You stopped all work");
+                return Ok(true);
+            }
+            "continue" => {
+                self.control = Control::default();
+                self.tell_all("You let it go on");
+                return Ok(true);
+            }
+            "parallel" => {
+                self.parallel(command["n"].as_u64().ok_or("it needs a number")?)?;
+                return Ok(true);
+            }
+            _ => {}
         }
         let id = text(command, "job");
         let mut job = self.jobs.get(id).cloned().ok_or("there is no such job")?;
@@ -254,6 +299,15 @@ impl Service {
             "cancel" => {
                 self.cancel(job, "");
                 return Ok(true);
+            }
+            // It is closed with the job. No step can have this id.
+            "log" => {
+                let address = text(command, "address").into();
+                let tab = Tab {
+                    address,
+                    ..Tab::default()
+                };
+                job.tabs.insert(inbox::LOG.into(), tab);
             }
             "try" => {
                 let address = text(command, "address");
@@ -295,8 +349,26 @@ impl Service {
         self.jobs.insert(job.id.clone(), job);
     }
 
+    /// Fewer places stop nothing: what works goes on, and the next one waits longer.
+    fn parallel(&mut self, n: u64) -> Result<(), String> {
+        self.settings.max_parallel = n;
+        let file = settings_file();
+        let mut all = json::read_or(&file, json!({}))?;
+        let fields = all.as_object_mut();
+        let fields = fields.ok_or(format!("{}: it must hold an object", file.display()))?;
+        fields.insert("maxParallel".into(), json!(n));
+        json::write(&file, &all)
+    }
+
     fn tell(&mut self, job: &Job, text: &str, level: &str) {
         let event = json!({"at": now(), "job": job.id, "title": job.title, "project": job.project, "text": text, "level": level});
+        self.feed.insert(0, event);
+        self.feed.truncate(200);
+    }
+
+    /// What the user did to all jobs at once.
+    fn tell_all(&mut self, text: &str) {
+        let event = json!({"at": now(), "job": null, "title": "", "project": "", "text": text, "level": "you"});
         self.feed.insert(0, event);
         self.feed.truncate(200);
     }
@@ -441,7 +513,7 @@ impl Service {
 
     /// Starts what has a place. What was started first is finished first.
     fn launch(&mut self) -> Result<(), String> {
-        if now() < self.until {
+        if self.control.stopped || now() < self.control.until {
             return Ok(());
         }
         let mut queued: Vec<Job> = self.jobs.values().cloned().collect();
@@ -493,32 +565,24 @@ impl Service {
 
     /// Runs the step of a job in a thread of its own. When its agent is at work already, that only watches it.
     fn run(&mut self, job: &Job) {
-        let (stop, go) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let signals: [Arc<AtomicBool>; 3] = Default::default();
+        let [stop, halt, go] = signals.clone();
         let run = Running {
             log: command::log(job),
             said: String::new(),
             stop: stop.clone(),
-            go: go.clone(),
+            halt,
+            go,
         };
         self.running.insert(job.id.clone(), run);
-        let task = Task::new(job, self.settings.step_minutes, stop.clone());
+        let task = Task::new(job, self.settings.step_minutes, stop);
         let (id, ticket, sender) = (job.id.clone(), job.ticket, self.sender.clone());
         // Nobody listens any more when the service ends.
         let tell = move |news| _ = sender.send((id.clone(), ticket, news));
         if job.is_by_agent() {
             // A talk may change what the job is about.
             let knows_about = !job.is_talk() && !job.top(&self.jobs).about.is_empty();
-            let agent = Agent::new(
-                task,
-                job,
-                knows_about,
-                self.settings,
-                (stop, go),
-                tell.clone(),
-            );
+            let agent = Agent::new(task, job, knows_about, self.settings, signals, tell.clone());
             std::thread::spawn(move || tell(agent.run()));
         } else {
             std::thread::spawn(move || tell(News::Over(task.run())));
@@ -541,12 +605,12 @@ impl Service {
             News::Need(need) => self.attend(&mut job, need),
             News::Over(answer) => {
                 self.close_run(&mut job, answer.outcome, &answer.summary);
+                if answer.outcome == Outcome::Stopped && !answer.text.is_empty() {
+                    self.tell(&job, &answer.text, "you");
+                }
                 if !job.is_being_cancelled() {
                     self.over(&mut job, answer);
                 }
-            }
-            News::Left if job.is_being_cancelled() => {
-                self.close_run(&mut job, Outcome::Stopped, "Cancelled");
             }
             News::Left => _ = self.running.remove(&id),
         }
@@ -666,9 +730,9 @@ impl Service {
         job.since = now();
         job.status = Status::Queued;
         match answer.outcome {
-            Outcome::Stopped => {}
+            Outcome::Stopped => job.interrupted |= had_its_work,
             Outcome::Limit => {
-                self.until = now() + self.settings.limit_minutes * 60.0;
+                self.control.until = now() + self.settings.limit_minutes * 60.0;
                 job.interrupted |= had_its_work;
                 let text = "The subscription limit is reached, everything waits";
                 self.tell(job, text, "back");
@@ -802,17 +866,11 @@ impl Service {
             job = child;
         }
         job.refused = Some(refusal);
+        job.close_card();
         if let Some(run) = self.running.get(&job.id) {
-            run.stop.store(true, Ordering::Relaxed);
-            if job.is_at_work() {
-                // The copy is made, and Herdr may not answer the thread of the agent. Nobody has to wait for that.
-                self.close_run(&mut job, Outcome::Stopped, "Cancelled");
-            } else {
-                job.close_card();
-            }
+            run.halt();
             job.status = Status::Working;
         } else if job.status != Status::Calling {
-            job.close_card();
             job.status = Status::Queued;
         }
         self.jobs.insert(job.id.clone(), job);
@@ -822,15 +880,11 @@ impl Service {
     fn end_cancelled(&mut self) {
         let mut cancelled: Vec<Job> = self.jobs.values().cloned().collect();
         cancelled.retain(|j| {
-            let is_still = self.running.contains_key(&j.id) || j.status == Status::Calling;
-            j.is_being_cancelled() && !is_still
+            j.is_being_cancelled()
+                && j.status != Status::Calling
+                && !self.running.contains_key(&j.id)
         });
         for mut job in cancelled {
-            // With the job that the user started, the tabs are closed at once.
-            let goes_on = (job.caller(&self.jobs)).is_some_and(|c| !c.is_being_cancelled());
-            if goes_on && job.status == Status::Working {
-                self.interrupt(&job);
-            }
             self.finish(&mut job, Status::Cancelled);
             self.jobs.insert(job.id.clone(), job);
         }
@@ -844,19 +898,6 @@ impl Service {
         }
         job.refused = Some(refusal);
         self.finish(job, Status::Done);
-    }
-
-    /// Stops the agent of a called pipeline that is cancelled. Its tab stays, but the caller goes on in the same copy,
-    /// so it must not work there any more.
-    fn interrupt(&mut self, job: &Job) {
-        let step = &job.steps[job.at];
-        let tab = job.tabs.get(text(step, "id"));
-        let tab = tab.filter(|t| job.is_by_agent() && job.has_its_work(t));
-        if tab.is_some_and(|t| !herdr::interrupt(&t.address)) {
-            let title = text(step, "title");
-            let text = format!("Herdr does not answer, so {title} may still be at work");
-            self.tell(job, &text, "you");
-        }
     }
 
     /// The step is over with this result, by the way with this word, see `pipeline::ways`.
@@ -1020,7 +1061,7 @@ impl Service {
             &self.running,
             &self.feed,
             &self.settings,
-            self.until,
+            &self.control,
         );
         let is_same = view == self.shown.0;
         if is_same && (0.0..20.0).contains(&(now() - self.shown.1)) {
@@ -1028,7 +1069,7 @@ impl Service {
         }
         if !is_same {
             json::write(&folders::home().join("events.json"), &json!(self.feed))?;
-            json::write(&control(), &json!({"until": self.until}))?;
+            json::write(&control_file(), &json!(self.control))?;
         }
         let mut state = view.clone();
         state["time"] = json!(now());

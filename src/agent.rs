@@ -47,6 +47,8 @@ pub struct Agent {
     settings: Settings,
     /// Set when the service does not need this thread any more.
     stop: Arc<AtomicBool>,
+    /// Set before `stop` when the user wants the agent to stop too.
+    halt: Arc<AtomicBool>,
     /// Set when the user has said that a late agent may go on.
     go: Arc<AtomicBool>,
     tell: Box<dyn Fn(News) + Send>,
@@ -74,7 +76,7 @@ impl Agent {
         job: &Job,
         knows_about: bool,
         settings: Settings,
-        (stop, go): (Arc<AtomicBool>, Arc<AtomicBool>),
+        [stop, halt, go]: [Arc<AtomicBool>; 3],
         tell: impl Fn(News) + Send + 'static,
     ) -> Agent {
         let step = &job.steps[job.at];
@@ -87,6 +89,7 @@ impl Agent {
             is_talk: job.is_talk(),
             settings,
             stop,
+            halt,
             go,
             tell: Box::new(tell),
             said: String::new(),
@@ -97,9 +100,27 @@ impl Agent {
 
     pub fn run(mut self) -> News {
         match self.work() {
-            Err(Broken::Stopped) if self.job.has_its_work(&self.tab) => News::Left,
+            Err(Broken::Stopped) if self.job.has_its_work(&self.tab) => {
+                if self.halt.load(Ordering::SeqCst) {
+                    News::Over(self.interrupt())
+                } else {
+                    News::Left
+                }
+            }
             result => News::Over(result.into()),
         }
+    }
+
+    /// The agent stays in its tab, where it can go on later.
+    fn interrupt(&self) -> Answer {
+        let mut answer = Answer::from(Err(Broken::Stopped));
+        if !herdr::interrupt(&self.tab.address) {
+            answer.text = format!(
+                "Herdr does not answer, so {} may still be at work",
+                self.title
+            );
+        }
+        answer
     }
 
     fn work(&mut self) -> Result<Answer, Broken> {
@@ -165,8 +186,14 @@ impl Agent {
         let tab = format!("pl-{}-{id}", self.job.id);
         let name = name(&format!("{}/{id}", self.job.id));
         let work = self.task.work.clone();
-        let address = self.patient(|| herdr::start(&name, &space, &tab, &work, &argv))?;
-        let pid = self.patient(|| herdr::pid(&address, &argv))?;
+        let started = self
+            .patient(|| herdr::start(&name, &space, &tab, &work, &argv))
+            .and_then(|address| Ok((self.patient(|| herdr::pid(&address, &argv))?, address)));
+        if let Err(Broken::Stopped) = started {
+            // It may be at work already, and nobody would know its tab.
+            herdr::close(&[&name]);
+        }
+        let (pid, address) = started?;
         let title = self.job.title.chars().take(40).collect();
         herdr::name(space, title, tab, self.title.clone());
         self.tab = Tab {
@@ -228,7 +255,7 @@ impl Agent {
     fn pause(&self) -> Result<(), Broken> {
         let began = Instant::now();
         loop {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::SeqCst) {
                 return Err(Broken::Stopped);
             }
             let left = self.settings.poll_seconds - began.elapsed().as_secs_f64();
