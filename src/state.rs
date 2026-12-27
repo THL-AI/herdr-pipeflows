@@ -3,23 +3,33 @@
 use crate::command::{last_line, read_ends};
 use crate::job::{self, Job, Status, now};
 use crate::json::{self, list, text};
-use crate::service::{Control, Running, Settings};
+use crate::service::{Control, Running};
+use crate::settings::Settings;
 use crate::{card, draw, folders, pipeline, tab};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 const DAY: f64 = 86_400.0;
 
 /// All jobs on the disk, by id. One that cannot be read hides no other.
 pub fn jobs() -> BTreeMap<String, Job> {
-    let mut out = BTreeMap::new();
+    jobs_and_unread().0
+}
+
+/// The same, and the files that cannot be read, each with the reason.
+pub fn jobs_and_unread() -> (BTreeMap<String, Job>, Vec<(PathBuf, String)>) {
+    let (mut jobs, mut unread) = (BTreeMap::new(), vec![]);
     for file in folders::files(&folders::home().join("jobs")) {
         match json::read(&file).and_then(job::from_file) {
-            Ok(job) => _ = out.insert(job.id.clone(), job),
-            Err(e) => eprintln!("{}: {e}", file.display()),
+            Ok(job) => _ = jobs.insert(job.id.clone(), job),
+            Err(why) => {
+                eprintln!("{}: {why}", file.display());
+                unread.push((file, why));
+            }
         }
     }
-    out
+    (jobs, unread)
 }
 
 /// Keeps the jobs that are in the state: all that are not over, and those that ended in the last day.

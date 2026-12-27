@@ -1,9 +1,9 @@
 //! `pipeflows doctor`: is all here that the engine needs, and does Herdr still do what we ask of it?
 //! It really opens a tab, for a few seconds, with a small program in the place of an agent.
 
+use crate::ending::{ENDING, end_by_signals};
 use crate::herdr::{self, Look, Trouble};
 use crate::job::now;
-use crate::service::{ENDING, end_by_signals};
 use crate::{folders, json};
 use serde_json::Value;
 use std::fs::{File, TryLockError};

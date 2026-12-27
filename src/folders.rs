@@ -24,6 +24,11 @@ pub fn job_file(id: &str) -> PathBuf {
     home().join("jobs").join(format!("{id}.json"))
 }
 
+/// Where a command goes from the inbox when it cannot be read and may be the start of a job. Nothing looks there but people.
+pub fn unread() -> PathBuf {
+    home().join("unread")
+}
+
 /// The copy of the project where a job works, with all that it calls. `id` is that of the job that the user started.
 pub fn work(id: &str) -> PathBuf {
     home().join("work").join(id)

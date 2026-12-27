@@ -2127,6 +2127,102 @@ fn what_is_said_while_the_service_is_down_is_kept() {
     assert_eq!(settings, json!({"stepMinutes": 7, "maxParallel": 3}));
 }
 
+/// What the feed says to the user, the newest first: the job, its title and project, and the text.
+fn told_you(d: &Path) -> Vec<[String; 4]> {
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap_or("{}".into());
+    let state: Value = serde_json::from_str(&state).unwrap();
+    let feed = state["feed"].as_array().into_iter().flatten();
+    feed.filter(|e| e["level"] == "you")
+        .map(|e| ["job", "title", "project", "text"].map(|k| e[k].as_str().unwrap_or("").into()))
+        .collect()
+}
+
+#[test]
+fn a_job_whose_file_cannot_be_read_is_told_and_its_file_stays() {
+    let d = folder("unread-job");
+    let good = start(&d, &["true"], &["x"]);
+    let old = include_str!("job-0.1.0.json").replace("\"waits\"", "\"weights\"");
+    let files = [("no-field", &*old), ("no-json", "{")];
+    let path = |id: &str| d.join(format!("home/jobs/{id}.json"));
+    fs::create_dir_all(d.join("home/jobs")).unwrap();
+    for (id, text) in files {
+        fs::write(path(id), text).unwrap();
+    }
+    let _service = serve(&d);
+    job(&d, &good, "done");
+    let told = told_you(&d);
+    assert_eq!(told.len(), 2, "{told:?}");
+    for (id, title, project, why) in [
+        ("no-field", "Make it blue", "shop", "missing field `waits`"),
+        ("no-json", "", "", "EOF"),
+    ] {
+        let mut lines = told.iter();
+        let line = lines.find(|line| line[0] == id).unwrap();
+        assert_eq!((&*line[1], &*line[2]), (title, project));
+        let path = path(id).display().to_string();
+        assert!(line[3].contains(&path) && line[3].contains(why), "{line:?}");
+    }
+    for (id, text) in files {
+        assert_eq!(fs::read_to_string(path(id)).unwrap(), text);
+    }
+}
+
+/// Its caller would start it anew under the same id, over the file.
+#[test]
+fn a_called_job_whose_file_cannot_be_read_is_not_written_over() {
+    let d = folder("unread-child");
+    let _agents = Agents(&d);
+    write_caller(&d);
+    let mut service = serve_agents(&d, json!([{"sleep": 30}, {}]));
+    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let id = out.trim();
+    is_told(&d, 1);
+    let child = job(&d, id, "working")["child"].clone();
+    service.end("-TERM");
+    let file = d.join(format!("home/jobs/{}.json", child.as_str().unwrap()));
+    fs::write(&file, "{}").unwrap();
+
+    let _service = serve_fakes(&d, &[]);
+    job(&d, id, "waiting");
+    assert_eq!(run(&d, &["answer", id, "1", "again"]).0, 0);
+    assert_ne!(job(&d, id, "done")["children"]["sub"], child);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
+}
+
+#[test]
+fn a_start_that_cannot_be_read_is_told_and_kept() {
+    let d = folder("unread-start");
+    let id = start(&d, &["true"], &["Make it blue"]);
+    let inbox = d.join("home/inbox");
+    let start = fs::read_dir(&inbox).unwrap().next().unwrap().unwrap();
+    let old = fs::read_to_string(start.path()).unwrap();
+    let old = old.replace("\"waits\"", "\"weights\"");
+    fs::remove_file(start.path()).unwrap();
+    let files = [("1.json", &*old), ("2.json", "{")];
+    for (name, text) in files {
+        fs::write(inbox.join(name), text).unwrap();
+    }
+    // One that is no start is not kept.
+    fs::write(inbox.join("3.json"), r#"{"cmd": "cancel", "job": "gone"}"#).unwrap();
+    let _service = serve(&d);
+    until("the inbox is empty", || {
+        fs::read_dir(&inbox).unwrap().next().is_none().then_some(())
+    });
+    let told = told_you(&d);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0][..3], ["", "", ""]);
+    assert_eq!(told[1][..3], [&*id, "Make it blue", "shop"]);
+    assert!(told[1][3].contains("missing field `waits`"), "{told:?}");
+    let kept = d.join("home/unread");
+    assert_eq!(fs::read_dir(&kept).unwrap().count(), 2);
+    for ((name, text), line) in files.iter().zip(told.iter().rev()) {
+        let kept = kept.join(name);
+        assert_eq!(&fs::read_to_string(&kept).unwrap(), text);
+        assert!(line[3].contains(&kept.display().to_string()), "{line:?}");
+    }
+}
+
 /// A service whose Herdr hangs in `read` or `kill` while there is a file `hang-read` or `hang-kill`. Then its process is in a file `hangs-read`.
 fn serve_with_slow_herdr(d: &Path, answers: Value) -> Service {
     let mut service = serve_agents(d, answers);
