@@ -316,6 +316,7 @@ impl Agent {
             if let Some(text) = limit(&screen) {
                 return Ok(Some(Answer {
                     outcome: Outcome::Limit,
+                    way: String::new(),
                     text,
                     summary: "The subscription limit is reached".into(),
                 }));

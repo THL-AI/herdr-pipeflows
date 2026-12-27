@@ -3,9 +3,9 @@
 use crate::agent::{Agent, Need, News};
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
-use crate::job::{Job, Outcome, Run, Status, clip, now};
+use crate::job::{Job, Outcome, Refusal, Run, Status, clip, now};
 use crate::json::{has, list, text, texts};
-use crate::{card, copy, folders, herdr, job, json, prices, state};
+use crate::{card, copy, folders, herdr, job, json, pipeline, prices, state};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -149,9 +149,9 @@ impl Service {
         state::retain_shown(&mut jobs);
         let saved = jobs.clone();
         let mut at_work = vec![];
-        for job in jobs.values_mut().filter(|j| j.is_running()) {
-            let tab = job.tabs.get(text(&job.steps[job.at], "id"));
-            let is_at_work = job.is_by_agent() && tab.is_some_and(|t| job.has_its_work(t));
+        let is_running = |j: &&mut Job| j.is_running() && !j.is_being_cancelled();
+        for job in jobs.values_mut().filter(is_running) {
+            let is_at_work = job.is_at_work();
             if is_at_work {
                 // Agents live in Herdr and not in the service: this one went on without it.
                 at_work.push(job.id.clone());
@@ -194,6 +194,7 @@ impl Service {
         if let Ok(message) = message {
             self.hear(message);
         }
+        self.end_cancelled();
         self.calls();
         self.ask();
         if starts {
@@ -237,7 +238,17 @@ impl Service {
                 let mut options = options.iter().cloned();
                 let option = options.find(|o| o["choice"] == command["choice"]);
                 let option = option.ok_or("this is no answer to the card")?;
-                self.answer(&mut job, &option, text(command, "note").trim());
+                let note = text(command, "note").trim();
+                if option["choice"] == "cancel" {
+                    self.cancel(job, note);
+                    return Ok(true);
+                }
+                self.answer(&mut job, &option, note);
+            }
+            "cancel" if job.is_over() => return Err("this job is over".into()),
+            "cancel" => {
+                self.cancel(job, "");
+                return Ok(true);
             }
             "try" => {
                 let address = text(command, "address");
@@ -293,6 +304,7 @@ impl Service {
             let step = job.steps[job.at].clone();
             let (id_of_step, title) = (text(&step, "id"), text(&step, "title"));
             match job.child(&self.jobs).cloned() {
+                None if job.is_being_cancelled() => self.finish(&mut job, Status::Cancelled),
                 None => {
                     let id = job.id_of_child();
                     match job::call(&job, id.clone()) {
@@ -322,30 +334,52 @@ impl Service {
                         waited: child.waited(&self.jobs),
                         session: String::new(),
                     });
-                    if child.refused.is_none() {
-                        let briefs = child.gives_back().into_iter();
-                        let briefs: Vec<&str> = briefs
-                            .filter_map(|name| Some(child.briefs.get(name)?.as_str()))
-                            .collect();
-                        if !briefs.is_empty() {
-                            let gives = text(&step, "gives").into();
-                            job.briefs.insert(gives, briefs.join("\n\n"));
-                        }
-                    }
-                    match &child.refused {
-                        None => self.go_on(&mut job, "", child.answer()),
-                        Some(why) if has(&step, "else") => {
-                            self.go_on(&mut job, "else", why.clone());
-                        }
-                        Some(why) => {
-                            let ask = format!("{title} did not finish its work. Start it again?");
-                            self.stuck(&mut job, &ask, why);
-                        }
+                    if job.is_being_cancelled() {
+                        self.finish(&mut job, Status::Cancelled);
+                    } else {
+                        self.returned(&mut job, &child);
                     }
                 }
                 Some(_) => {}
             }
             self.jobs.insert(job.id.clone(), job);
+        }
+    }
+
+    /// What the job has called is over. A no, a failure or a cancel there takes the way that the step of the job has for it.
+    fn returned(&mut self, job: &mut Job, child: &Job) {
+        let step = job.steps[job.at].clone();
+        let briefs = child.gives_back().into_iter();
+        let briefs: Vec<&str> = briefs
+            .filter_map(|name| Some(child.briefs.get(name)?.as_str()))
+            .collect();
+        job.set_brief(briefs.join("\n\n"));
+        let text = child.answer();
+        let Some(refusal) = &child.refused else {
+            return self.go_on(job, "", text);
+        };
+        // Who cancels a part of a job has not said that the work before it is bad. So that goes nowhere back by itself.
+        let is_cancelled = child.status == Status::Cancelled;
+        if has(&step, "else") {
+            self.go_on(job, "else", text);
+        } else if has(&step, "back") && !is_cancelled {
+            self.send_back(job, text, &refusal.short, refusal.by_user);
+        } else if job.way_above(&self.jobs).is_some() && !is_cancelled {
+            let refusal = Refusal {
+                why: text,
+                ..refusal.clone()
+            };
+            self.give_up(job, refusal);
+        } else {
+            let ask = format!(
+                "{} did not finish its work. Go on without it?",
+                self::text(&step, "title")
+            );
+            let mut on = option("on", "Go on");
+            on["primary"] = json!(true);
+            let options = vec![on, option("again", "Start it again")];
+            let said = ("What it says", &*clip(&text, 1500));
+            self.card(job, "stuck", &ask, &text, options, said);
         }
     }
 
@@ -362,7 +396,9 @@ impl Service {
             let mut said = vec![];
             for s in &job.steps[..job.at] {
                 let gives = text(s, "gives");
-                if let Some(brief) = job.briefs.get(gives).filter(|_| needs.contains(&gives)) {
+                // One that was not on the way may give the same.
+                let is_its = needs.contains(&gives) && job.passed.contains_key(text(s, "id"));
+                if let Some(brief) = job.briefs.get(gives).filter(|_| is_its) {
                     said.push(format!("**{}**\n\n{brief}", text(s, "title")));
                 }
             }
@@ -373,7 +409,10 @@ impl Service {
             };
             let mut yes = option("yes", "Yes");
             yes["primary"] = json!(true);
-            let no = if has(&step, "back") {
+            // Without a way of its own the no goes up to a caller that has one.
+            let above = job.way_above(&self.jobs).filter(|_| !has(&step, "else"));
+            let goes_back = above.is_some_and(|j| has(&j.steps[j.at], "back"));
+            let no = if has(&step, "back") || goes_back {
                 with_note("no", "No, send it back")
             } else {
                 option("no", "No")
@@ -493,10 +532,16 @@ impl Service {
                 job.tabs.insert(step, tab);
             }
             News::Said(words) => run.said = words,
+            News::Need(_) if job.is_being_cancelled() => {}
             News::Need(need) => self.attend(&mut job, need),
             News::Over(answer) => {
                 self.close_run(&mut job, answer.outcome, &answer.summary);
-                self.over(&mut job, answer);
+                if !job.is_being_cancelled() {
+                    self.over(&mut job, answer);
+                }
+            }
+            News::Left if job.is_being_cancelled() => {
+                self.close_run(&mut job, Outcome::Stopped, "Cancelled");
             }
             News::Left => _ = self.running.remove(&id),
         }
@@ -571,6 +616,7 @@ impl Service {
             brief,
             about,
         } = inbox::parts(command);
+        let way = text(command, "way");
         let mut summary: String = text(command, "summary").trim().chars().take(160).collect();
         if summary.is_empty() {
             summary = format!(
@@ -585,17 +631,13 @@ impl Service {
             // It is one thing for the whole job, whichever pipeline has found it out.
             self.top(job).about = clip(&about, 1200);
         }
-        let gives = text(&job.steps[job.at], "gives").to_string();
-        if brief.is_empty() {
-            job.briefs.remove(&gives); // an old one would be about the result before this one
-        } else {
-            job.briefs.insert(gives, clip(&brief, 3000));
-        }
+        job.set_brief(clip(&brief, 3000));
         let text = clip(&result, 20_000);
         self.over(
             job,
             Answer {
                 outcome,
+                way: way.into(),
                 text,
                 summary,
             },
@@ -615,8 +657,7 @@ impl Service {
     fn over(&mut self, job: &mut Job, answer: Answer) {
         let step = job.steps[job.at].clone();
         let title = text(&step, "title");
-        let tab = job.tabs.get(text(&step, "id"));
-        let had_its_work = job.is_by_agent() && tab.is_some_and(|t| job.has_its_work(t));
+        let had_its_work = job.is_at_work();
         job.since = now();
         job.status = Status::Queued;
         match answer.outcome {
@@ -658,13 +699,22 @@ impl Service {
                 self.tell(job, &answer.summary, "back");
                 self.go_on(job, "else", answer.text);
             }
+            Outcome::Failed if job.way_above(&self.jobs).is_some() => {
+                self.tell(job, &answer.summary, "back");
+                let refusal = Refusal {
+                    why: format!("{title} failed:\n\n{}", answer.text),
+                    short: answer.summary,
+                    by_user: false,
+                };
+                self.give_up(job, refusal);
+            }
             Outcome::Failed => {
                 let ask = format!("{title} did not work out. Try again?");
                 self.stuck(job, &ask, &answer.text);
             }
             Outcome::Done => {
                 self.tell(job, &answer.summary, "good");
-                self.go_on(job, "", answer.text);
+                self.go_on(job, &answer.way, answer.text);
             }
         }
     }
@@ -688,8 +738,10 @@ impl Service {
             }
             return self.attend(job, None);
         }
+        let report = text(&json!(job.card), "why").to_string();
         job.close_card();
         match text(option, "choice") {
+            "on" => self.go_on(job, "", report),
             "yes" => self.go_on(
                 job,
                 "",
@@ -697,26 +749,19 @@ impl Service {
             ),
             "no" => {
                 let why = format!("The user said no.{}", and(" They said: "));
+                let short = if note.is_empty() { "You said no" } else { note };
                 if has(&step, "back") {
-                    let short = if note.is_empty() { "You said no" } else { note };
                     self.send_back(job, why, short, true);
                 } else if has(&step, "else") {
                     self.go_on(job, "else", why);
                 } else {
-                    job.refused = Some(why);
-                    self.finish(job, Status::Done);
+                    let refusal = Refusal {
+                        why,
+                        short: short.into(),
+                        by_user: true,
+                    };
+                    self.give_up(job, refusal);
                 }
-            }
-            "cancel" => {
-                let is_running = self.running.contains_key(&job.id);
-                self.close_run(job, Outcome::Stopped, "Cancelled");
-                if is_running && job.parent.is_some() {
-                    self.interrupt(job);
-                }
-                let title = text(&step, "title");
-                let why = format!("The user cancelled it at the step {title}.");
-                job.refused = Some(why);
-                self.finish(job, Status::Cancelled);
             }
             _ => {
                 // `again` or `reply`: the step runs once more. A word from the user is a new beginning.
@@ -733,6 +778,69 @@ impl Service {
         }
     }
 
+    /// Cancels a job with all that it calls. It is over when its step has stopped, as that works in the copy of the project.
+    fn cancel(&mut self, mut job: Job, note: &str) {
+        let title = text(&job.steps[job.at], "title");
+        let mut why = format!("The user cancelled it at the step {title}.");
+        if !note.is_empty() {
+            why += &format!(" They said: {note}");
+        }
+        let refusal = Refusal {
+            why,
+            short: "You cancelled it".into(),
+            by_user: true,
+        };
+        // Only the last one of those that are called has a step at work. The others end when what they called has.
+        while let Some(child) = job.open_child(&self.jobs).cloned() {
+            job.refused = Some(refusal.clone());
+            self.jobs.insert(job.id.clone(), job);
+            job = child;
+        }
+        job.refused = Some(refusal);
+        if let Some(run) = self.running.get(&job.id) {
+            run.stop.store(true, Ordering::Relaxed);
+            if job.is_at_work() {
+                // The copy is made, and Herdr may not answer the thread of the agent. Nobody has to wait for that.
+                self.close_run(&mut job, Outcome::Stopped, "Cancelled");
+            } else {
+                job.close_card();
+            }
+            job.status = Status::Working;
+        } else if job.status != Status::Calling {
+            job.close_card();
+            job.status = Status::Queued;
+        }
+        self.jobs.insert(job.id.clone(), job);
+    }
+
+    /// Ends the cancelled jobs whose step has stopped. `calls` does it for those that have called another one.
+    fn end_cancelled(&mut self) {
+        let mut cancelled: Vec<Job> = self.jobs.values().cloned().collect();
+        cancelled.retain(|j| {
+            let is_still = self.running.contains_key(&j.id) || j.status == Status::Calling;
+            j.is_being_cancelled() && !is_still
+        });
+        for mut job in cancelled {
+            // With the job that the user started, the tabs are closed at once.
+            let goes_on = (job.caller(&self.jobs)).is_some_and(|c| !c.is_being_cancelled());
+            if goes_on && job.status == Status::Working {
+                self.interrupt(&job);
+            }
+            self.finish(&mut job, Status::Cancelled);
+            self.jobs.insert(job.id.clone(), job);
+        }
+    }
+
+    /// The job ends without its work, because of a no or a failure that no step of it has a way for.
+    fn give_up(&mut self, job: &mut Job, refusal: Refusal) {
+        if !refusal.by_user {
+            let step = text(&job.steps[job.at], "id").to_string();
+            job.passed.insert(step, "else".into());
+        }
+        job.refused = Some(refusal);
+        self.finish(job, Status::Done);
+    }
+
     /// Stops the agent of a called pipeline that is cancelled. Its tab stays, but the caller goes on in the same copy,
     /// so it must not work there any more.
     fn interrupt(&mut self, job: &Job) {
@@ -746,20 +854,19 @@ impl Service {
         }
     }
 
-    /// The step is over with this result, by its usual way or by `else`, which always leads to the end.
+    /// The step is over with this result, by the way with this word, see `pipeline::ways`.
     fn go_on(&mut self, job: &mut Job, way: &str, result: String) {
         let step = &job.steps[job.at];
         let (id, gives) = (text(step, "id"), text(step, "gives"));
+        let ways = pipeline::ways(&job.steps, job.at);
+        let to = ways.iter().find(|(word, _)| *word == way);
+        let (_, to) = to.expect("a step is left only by a way of its own");
+        let to = job.steps.iter().position(|s| s["id"] == *to);
         job.passed.insert(id.into(), way.into());
-        job.results.insert(gives.into(), result);
-        self.move_to(
-            job,
-            if way == "else" {
-                usize::MAX
-            } else {
-                job.at + 1
-            },
-        );
+        if !gives.is_empty() {
+            job.results.insert(gives.into(), result);
+        }
+        self.move_to(job, to.unwrap_or(usize::MAX));
     }
 
     /// Goes to the step with this index, or ends the job when there is none. What was said about the last step does not count any more.
@@ -825,7 +932,8 @@ impl Service {
         job.since = now();
         let (what, level) = match (status, &job.refused) {
             (Status::Cancelled, _) => ("was cancelled", "you"),
-            (_, Some(_)) => ("is finished: you said no", "you"),
+            (_, Some(r)) if r.by_user => ("is finished: you said no", "you"),
+            (_, Some(_)) => ("is finished: it failed", "back"),
             _ => ("is finished", "good"),
         };
         self.tell(job, &format!("{} {what}", job.pipeline), level);

@@ -130,6 +130,8 @@ impl Started {
 
 pub struct Answer {
     pub outcome: Outcome,
+    /// When it is done: the word of the way it takes, as in `pipeline::ways`.
+    pub way: String,
     pub text: String,
     pub summary: String,
 }
@@ -165,11 +167,13 @@ impl From<Result<Answer, Broken>> for Answer {
             Ok(answer) => answer,
             Err(Broken::Stopped) => Answer {
                 outcome: Outcome::Stopped,
+                way: String::new(),
                 text: String::new(),
                 summary: "Stopped".into(),
             },
             Err(Broken::Late(why) | Broken::Error(why)) => Answer {
                 outcome: Outcome::Error,
+                way: String::new(),
                 summary: clip(why.lines().next().unwrap_or(""), 150),
                 text: why,
             },
@@ -347,15 +351,20 @@ pub fn judge(step: &Value, code: i32, output: &str) -> Result<(String, String), 
 fn answer(step: &Value, code: i32, output: &str) -> Answer {
     let title = text(step, "title");
     match judge(step, code, output) {
-        Ok((_, text)) => Answer {
+        Ok((way, text)) => Answer {
             outcome: Outcome::Done,
             text,
-            summary: format!("{title}: passed"),
+            summary: match way.as_str() {
+                "" => format!("{title}: passed"),
+                case => format!("{title}: {case}"),
+            },
+            way,
         },
         Err(text) => {
             let last = last_line(output).map(|l| format!(". {l}"));
             Answer {
                 outcome: Outcome::Failed,
+                way: String::new(),
                 text,
                 summary: format!("{title}: failed{}", last.unwrap_or_default()),
             }

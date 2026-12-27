@@ -31,6 +31,7 @@ pipeflows status               what the service does, for people
 pipeflows past PROJECT N       the last N finished jobs of a project, as JSON
 pipeflows answer JOB CARD CHOICE [NOTE]
                                answers a card
+pipeflows cancel JOB           ends a job, with all that it calls
 pipeflows try JOB              starts what the card asks you to look at, in a tab, and prints its address
 pipeflows numbers --file FILE [--last N] [--job JOB] --json
                                what a pipeline takes, as JSON: the average of its last finished jobs, or one job
@@ -38,8 +39,8 @@ pipeflows check FILE           what is wrong in a pipeline file or a timers.json
 pipeflows rehearse ...         tries the commands of a pipeline on a copy of the project; alone it says how
 pipeflows list                 every pipeline of every known project, as JSON
 pipeflows unseen --file FILE   what is in the folder of the user and a new job would not see, as JSON
-pipeflows hand-in JOB TICKET done|failed|ask SUMMARY
-                               for agents: ends the step, with its result as input
+pipeflows hand-in JOB TICKET done|failed|ask SUMMARY [--case CASE]
+                               for agents: ends the step, with its result as input; a route needs the case
 pipeflows plan JOB TICKET      for agents: shows the checklist in the input";
 
 /// The exit codes are those of INTERFACE.md: 0 done, 1 refused, 2 wrong usage.
@@ -68,6 +69,7 @@ fn main() -> ExitCode {
         },
         ["answer", job, card, choice] => inbox::answer(job, card, choice, ""),
         ["answer", job, card, choice, note] => inbox::answer(job, card, choice, note),
+        ["cancel", job] => inbox::cancel(job),
         ["try", job] => inbox::try_it(job),
         [
             "hand-in",
@@ -75,17 +77,17 @@ fn main() -> ExitCode {
             ticket,
             outcome @ ("done" | "failed" | "ask"),
             summary,
-        ] => match ticket.parse() {
-            Ok(ticket) => inbox::hand_in(job, ticket, outcome, summary),
-            Err(_) => return wrong_usage(),
+            ref case @ ..,
+        ] => match (ticket.parse(), case) {
+            (Ok(ticket), []) => inbox::hand_in(job, ticket, outcome, summary, ""),
+            (Ok(ticket), ["--case", case]) => inbox::hand_in(job, ticket, outcome, summary, case),
+            _ => return wrong_usage(),
         },
         ["plan", job, ticket] => match ticket.parse() {
             Ok(ticket) => inbox::plan(job, ticket),
             Err(_) => return wrong_usage(),
         },
         // Known, so that they are refused and not called wrong usage.
-        ["cancel", job] => inbox::the_job(job)
-            .and_then(|_| Err("this version cannot cancel a job yet, only by its card".into())),
         ["timer", _, "on" | "off"] => Err("this version cannot turn on a timer yet".into()),
         ["hook", _, ..] => Err("this version cannot pull a hook yet".into()),
         ["check", file] => check::check(Path::new(file)),

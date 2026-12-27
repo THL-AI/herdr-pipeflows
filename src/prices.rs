@@ -5,6 +5,7 @@ use crate::agent;
 use crate::folders;
 use crate::job::{Job, now};
 use crate::json::{self, text};
+use crate::pipeline;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -125,7 +126,7 @@ fn read(root: &str, jobs: &BTreeMap<String, Job>) -> (Prices, bool) {
 
 fn turns_of(job: &Job) -> Vec<Turn<'_>> {
     let mut out = vec![];
-    for step in job.steps.iter().filter(|s| s["kind"] == "agent") {
+    for step in job.steps.iter().filter(|s| pipeline::is_by_agent(s)) {
         let id = text(step, "id");
         let turn = |start, session| Turn {
             start,
