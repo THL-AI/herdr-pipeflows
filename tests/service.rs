@@ -1945,6 +1945,222 @@ fn what_is_said_while_the_service_is_down_is_kept() {
     assert_eq!(settings, json!({"stepMinutes": 7, "maxParallel": 3}));
 }
 
+/// A service whose Herdr hangs in `read` or `kill` while there is a file `hang-read` or `hang-kill`. Then its process is in a file `hangs-read`.
+fn serve_with_slow_herdr(d: &Path, answers: Value) -> Service {
+    let mut service = serve_agents(d, answers);
+    service.end("-TERM");
+    let hc = fs::read_to_string(d.join("hc")).unwrap();
+    let hang = "\nwhile (d.parent / f'hang-{a[0]}').exists(): (d.parent / f'hangs-{a[0]}').write_text(f'{os.getpid()}\\n'); time.sleep(0.05)\nlost = ";
+    let slow = hc.replacen("\nlost = ", hang, 1);
+    assert_ne!(hc, slow);
+    fs::write(d.join("hc"), slow).unwrap();
+    serve_fakes(d)
+}
+
+/// Waits until Herdr hangs, and returns its process. That one outlives the service.
+#[track_caller]
+fn herdr_hangs(d: &Path, what: &str) -> String {
+    until("Herdr hangs", || {
+        let pid = fs::read_to_string(d.join(format!("hangs-{what}"))).ok()?;
+        pid.strip_suffix('\n').map(String::from)
+    })
+}
+
+fn kill(pid: &str) {
+    let mut kill = Command::new("kill");
+    assert!(kill.args(["-KILL", pid]).status().unwrap().success());
+}
+
+/// What an agent does to work until there is a file `go`.
+const UNTIL_GO: &str = "until [ -e \"$FAKE/go\" ]; do sleep 0.05; done";
+
+/// Another job runs from its start to its last step.
+#[track_caller]
+fn another_job_runs(d: &Path) {
+    let other = start(d, &["true"], &["x"]);
+    let log = d.join(format!("home/logs/{other}/001-s0.log"));
+    until("another job runs", || log.exists().then_some(()));
+}
+
+#[test]
+fn a_herdr_that_hangs_at_the_end_of_a_run_holds_up_nothing() {
+    let d = folder("herdr-run");
+    let _agents = Agents(&d);
+    fs::write(d.join("hang-read"), "").unwrap();
+    let answers =
+        json!([{"sh": "echo first words", "outcome": "ask"}, {"sh": "echo second words"}]);
+    let mut service = serve_with_slow_herdr(&d, answers);
+    let id = start_agent(&d, &["it"]);
+    herdr_hangs(&d, "read");
+    is_awake(&d);
+    // The next run is in the same tab, so it waits until the screen of this one was read.
+    job(&d, &id, "waiting");
+    assert_eq!(run(&d, &["answer", &id, "1", "reply", "yes"]).0, 0);
+    job(&d, &id, "queued");
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(told(&d).len(), 1);
+    fs::remove_file(d.join("hang-read")).unwrap();
+    job(&d, &id, "done");
+    let first = printed(&d, &id, "001-a");
+    assert!(
+        first.contains("first words") && !first.contains("second words"),
+        "{first}"
+    );
+    // Its tab was closed only after this one was read.
+    assert!(printed(&d, &id, "002-a").contains("second words"));
+
+    // One that never answers holds up neither the job nor the end of the service.
+    fs::write(d.join("queue.json"), r#"[{"outcome": "ask"}]"#).unwrap();
+    fs::write(d.join("hang-read"), "").unwrap();
+    fs::remove_file(d.join("hangs-read")).unwrap();
+    let (code, _, err) = run(
+        &d,
+        &[
+            "start",
+            "--file",
+            "shop/.pipeflows/p.json",
+            "--set",
+            "in-0=x",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    herdr_hangs(&d, "read");
+    ends_in_time(&mut service);
+    fs::remove_file(d.join("hang-read")).unwrap();
+}
+
+#[test]
+fn a_herdr_that_hangs_at_the_end_of_a_job_holds_up_nothing() {
+    let d = folder("herdr-job");
+    let _agents = Agents(&d);
+    let mut service = serve_with_slow_herdr(&d, json!([{"sh": UNTIL_GO}]));
+    let id = start_agent(&d, &["it"]);
+    is_told(&d, 1);
+    fs::write(d.join("hang-kill"), "").unwrap();
+    fs::write(d.join("go"), "").unwrap();
+    let herdr = herdr_hangs(&d, "kill");
+    is_awake(&d);
+    another_job_runs(&d);
+    let folders = ["tmp", "work"].map(|f| d.join("home").join(f).join(&id));
+    let waits = || {
+        job(&d, &id, "working");
+        assert!(is_alive(&agents(&d)[0]));
+        assert!(folders.iter().all(|f| f.exists()), "the agent is in them");
+    };
+    waits();
+    service.end("-KILL");
+    kill(&herdr);
+
+    // The next service closes the tab, and only then the job is done.
+    for old in ["hangs-kill", "home/state.json"] {
+        fs::remove_file(d.join(old)).unwrap();
+    }
+    let _service = serve_fakes(&d);
+    herdr_hangs(&d, "kill");
+    waits();
+    fs::remove_file(d.join("hang-kill")).unwrap();
+    let j = job(&d, &id, "done");
+    assert_eq!(j["results"].as_array().unwrap().len(), 1);
+    assert!(!is_alive(&agents(&d)[0]));
+    assert!(!folders.iter().any(|f| f.exists()));
+    assert!(!feed(&d, "you").iter().any(|t| t.starts_with("Herdr")));
+}
+
+#[test]
+fn a_herdr_that_is_away_at_the_end_of_a_job_is_told() {
+    let d = folder("herdr-away");
+    let _agents = Agents(&d);
+    let _service = serve_agents(&d, json!([{"sh": UNTIL_GO}]));
+    let id = start_agent(&d, &["it"]);
+    is_told(&d, 1);
+    until("its tab is known", || {
+        job(&d, &id, "working")["terms"][0].as_str().map(|_| ())
+    });
+    fs::write(d.join("lost"), "9e9").unwrap();
+    fs::write(d.join("go"), "").unwrap();
+    until("it is cleared up", || {
+        (job(&d, &id, "working")["note"] == "clears up its copy of the project").then_some(())
+    });
+    is_awake(&d);
+    another_job_runs(&d);
+    job(&d, &id, "working");
+    job(&d, &id, "done");
+    let said = "Herdr does not answer, so tabs of its agents may still be open";
+    assert_eq!(feed(&d, "you"), [said]);
+    for folder in ["tmp", "work"] {
+        assert!(!d.join("home").join(folder).join(&id).exists());
+    }
+}
+
+#[test]
+fn a_big_tmpdir_holds_up_nothing() {
+    let d = folder("big");
+    let _service = serve(&d);
+    let many = "cd \"$TMPDIR\"; seq 100000 | xargs touch";
+    let id = start(&d, &[many], &["x"]);
+    until("it is cleared up", || {
+        (job(&d, &id, "working")["note"] == "clears up its copy of the project").then_some(())
+    });
+    let tmp = d.join("home/tmp").join(&id);
+    assert!(tmp.exists(), "the state says it before all is deleted");
+    is_awake(&d);
+    job(&d, &id, "done");
+    assert!(!tmp.exists());
+}
+
+#[test]
+fn a_tmpdir_that_cannot_be_deleted_is_told() {
+    let d = folder("tmpdir");
+    let _rights = Rights(&d);
+    let _service = serve(&d);
+    let id = start(
+        &d,
+        &["mkdir \"$TMPDIR/a\"; echo x > \"$TMPDIR/a/f\"; chmod 555 \"$TMPDIR/a\""],
+        &["x"],
+    );
+    job(&d, &id, "done");
+    let tmp = d.join("home/tmp").join(&id);
+    if !tmp.exists() {
+        return; // only root can delete it
+    }
+    let said = format!(
+        "Its temporary files in {} could not be deleted. ",
+        tmp.display()
+    );
+    let told = feed(&d, "you");
+    assert!(told.len() == 1 && told[0].starts_with(&said), "{told:?}");
+    assert!(!d.join("home/work").join(&id).exists());
+}
+
+/// Herdr took so long to open it that the job was over meanwhile.
+#[test]
+fn the_tab_of_a_try_that_came_too_late_is_closed_beside_the_work() {
+    let d = folder("late-try");
+    let _agents = Agents(&d);
+    let mut service = serve_with_slow_herdr(&d, json!([]));
+    let id = start(&d, &["true"], &["x"]);
+    job(&d, &id, "done");
+    let mut open = Command::new(d.join("hc"));
+    open.args(["run", "--name", "late", "--cwd", "/", "--", "sleep", "60"]);
+    assert!(open.env("FAKE", &d).output().unwrap().status.success());
+    fs::write(d.join("hang-kill"), "").unwrap();
+    let late = json!({"cmd": "tab", "job": id, "which": "Try", "address": "t1"});
+    let file = d.join("home/inbox/1.json");
+    fs::write(&file, late.to_string()).unwrap();
+    let herdr = herdr_hangs(&d, "kill");
+    is_awake(&d);
+    job(&d, &id, "done");
+    ends_in_time(&mut service);
+    kill(&herdr);
+
+    assert!(is_alive(&agents(&d)[0]));
+    fs::remove_file(d.join("hang-kill")).unwrap();
+    let _service = serve_fakes(&d);
+    until("the next service closes it", || {
+        (!is_alive(&agents(&d)[0]) && !file.exists()).then_some(())
+    });
+}
+
 #[test]
 fn a_talk_can_be_stopped_and_cancelled() {
     for is_down in [false, true] {
