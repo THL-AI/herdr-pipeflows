@@ -152,6 +152,12 @@ class Test(unittest.TestCase):
         self.assertEqual(json.loads(self.run_("unseen", "--file", p["file"])), {"base": "origin/main", "branch": "main", "commits": 0, "files": 1})
         self.assertIsNone(json.loads(self.run_("numbers", "--file", p["file"], "--json"))["usd"])
 
+    def test_an_idle_service_shows_that_it_runs(self):
+        self.serve()
+        time.sleep(2)  # what changes at its start is written by then
+        before = self.until(lambda s: s.get("time"))
+        self.until(lambda s: s["time"] > before, 24)
+
     def test_what_is_wrong_is_refused(self):
         f = self.file("p", ONLY)
         for args, code in ((["start", "--file", f], 1), (["start", "--file", f, "--set", "nope=1"], 1), (["start", "--file", f, "--from", "nope", "x"], 1), (["cancel", "nope"], 1), (["answer", "nope", "1", "yes"], 1),
@@ -206,6 +212,15 @@ class Test(unittest.TestCase):
         self.run_("hook", "part", "--set", "n=8", "--title", "Eight")  # its own name
         self.until(lambda s: any(j["title"] == "Eight" and j["status"] == "done" for j in s["jobs"]))
 
+    def test_a_hook_with_an_empty_input_starts_nothing(self):
+        self.file("part", HOOK, inputs={"n": "x"})
+        self.serve()
+        self.run_("hook", "part", "--set", "n= ")
+        s = self.until(lambda s: s if any("did not start part" in e["text"] and e["level"] == "back" for e in s["feed"]) else None)
+        self.assertEqual(s["jobs"], [])
+        self.run_("hook", "part", "--set", "n=8")
+        self.until(lambda s: [j["status"] for j in s["jobs"]] == ["done"])
+
     def test_timers(self):
         f = self.file("part", {**HOOK, "run": "echo \"$IN_N\"; exit 1", "else": "end"}, inputs={"n": "x"})
         self.serve()
@@ -241,6 +256,33 @@ class Test(unittest.TestCase):
         self.assertIn("red, please", self.calls()[1]["prompt"])
         self.assertEqual(self.calls()[1]["session"], self.calls()[0]["session"])
         self.assertIn("This step is over", self.run_("hand-in", id, 1, "done", "late", code=1, text="x"))
+
+    def test_an_agent_may_not_stop_all_work(self):
+        id = self.begin(ONLY, answers=[{"sleep": 6}])
+        tab = self.called(1)[0]["term"]
+        self.until(lambda s: any(tab in j["terms"] for j in s["jobs"]))  # before that the engine does not know whose tab it is
+        for command in (["stop"], ["continue"], ["parallel", 3]):
+            self.assertIn("Only the user", self.run_(*command, code=1, HC_TERMINAL_ID=tab))
+        self.job(id, "done")
+        s = self.state()
+        self.assertEqual((s["stopped"], s["maxParallel"]), (False, 1))
+
+    def test_an_agent_may_not_start_jobs_or_change_timers(self):
+        id = self.begin(ONLY, answers=[{"sleep": 6}])
+        tab = self.called(1)[0]["term"]
+        self.until(lambda s: any(tab in j["terms"] for j in s["jobs"]))  # before that the engine does not know whose tab it is
+        self.timer("off", at="09:00", hook="p")
+        timer = self.until(lambda s: s["timetable"])[0]["id"]
+        file = self.repo / ".pipeflows/timers.json"
+        before = file.read_text()
+        for command in (["start", "--file", self.repo / ".pipeflows/p.json", "more"], ["timer", timer, "on"],
+                        ["timer-save", "--file", file, "on", '{"at": "10:00", "hook": "p"}'], ["timer-delete", timer]):
+            with self.subTest(command[0]):
+                self.assertIn("Only the user", self.run_(*command, code=1, HC_TERMINAL_ID=tab))
+        self.job(id, "done")
+        s = self.state()
+        self.assertEqual(file.read_text(), before)
+        self.assertEqual(([t["on"] for t in s["timetable"]], [j["id"] for j in s["jobs"]]), ([False], [id]))
 
     def test_the_service_starts_again_while_an_agent_works(self):
         f = self.file("p", ONLY)
@@ -396,6 +438,15 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(len(self.calls()), 1)
 
+    def test_a_late_agent_gets_its_time_again(self):
+        self.settings(stepMinutes=0.05)
+        id = self.begin(ONLY, answers=[{"sleep": 5}])
+        self.assertIn("has worked", self.pick(id, "go", kind="late")["ask"])
+        time.sleep(1)  # while it still works
+        self.assertEqual(self.state()["cards"], [], "it does not ask again at once")
+        self.job(id, "done")
+        self.assertEqual(len(self.calls()), 1)
+
     def test_a_crash_is_tried_twice(self):
         id = self.begin(ONLY, answers=[{"crash": 1}, {"crash": 1}, {}])
         self.pick(id, "again", kind="stuck")
@@ -431,6 +482,14 @@ class Test(unittest.TestCase):
         self.assertGreater(time.time(), until, "nothing starts before")
         self.assertTrue(self.calls()[1]["same"])
 
+    def test_the_limit_lasts_its_minutes(self):
+        self.settings(limitMinutes=1)
+        id = self.begin(ONLY, answers=[{"limit": 1}])
+        away = self.until(lambda s: s["until"]) - time.time()
+        self.assertGreater(away, 45)
+        self.assertLessEqual(away, 60)
+        self.job(id, "queued")
+
     def test_who_does_a_step(self):
         """The agent of the pipeline, that of a step, another program, and the MCP servers."""
         other = str(self.d / "other-agent")
@@ -445,6 +504,10 @@ class Test(unittest.TestCase):
         f = self.file("r", ONLY, {"id": "q", "title": "Q", "kind": "pipeline", "pipeline": "q", "with": {"input": "build-out"}, "gives": "q-out"}, mcp=False)
         self.job(self.run_("start", "--file", f, "x"), "done")
         self.assertEqual(["--strict-mcp-config" in x["argv"] for x in self.calls()[3:]], [True, True], "also in the pipeline that it calls")
+
+    def test_an_agent_is_told_the_skill_of_its_step(self):
+        self.job(self.begin({**ONLY, "skill": "paint:walls"}, agent("last", ["build-out"]), answers=[{}, {}]), "done")
+        self.assertEqual(["paint:walls" in c["prompt"] for c in self.calls()], [True, False])
 
     def test_a_route_that_an_agent_decides(self):
         route = {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "to": {"a bug": "x", "no": "end"}, "do": "choose"}
@@ -490,6 +553,29 @@ class Test(unittest.TestCase):
         self.assertEqual((j["loop"]["why"], j["loop"]["text"], bool(j["files"])), ("The LED blinks", "long", True))
         tab = self.run_("try", id)
         self.until(lambda s: "good" in (self.d / "terms" / tab / "screen").read_text())
+
+    def test_the_user_works_in_the_tab_of_the_log(self):
+        id = self.begin(ONLY, TEST, {**ASK, "try": "sleep 60"}, answers=[GOOD])
+        card = self.card(id)["id"]
+        opened = [self.run_("log", id), self.run_("try", id)]
+        self.run_("stop")
+        self.until(lambda s: s["stopped"])  # so the engine knows of both tabs, as it was told before
+        self.assertEqual(set(opened) - set(self.tabs()), set())
+        for args in (("answer", id, card, "yes"), ("cancel", id), ("stop",), ("continue",)):
+            self.assertIn("Only the user", self.run_(*args, code=1, HC_TERMINAL_ID=self.calls()[0]["term"]))
+        for tab in opened:
+            self.run_("continue", HC_TERMINAL_ID=tab)
+            self.until(lambda s: not s["stopped"])
+            self.run_("stop", HC_TERMINAL_ID=tab)
+            self.until(lambda s: s["stopped"])
+        self.run_("continue")
+        self.run_("answer", id, card, "yes", HC_TERMINAL_ID=opened[0])
+        self.job(id, "done")
+        self.until(lambda s: not self.tabs())
+        log = self.run_("log", id)
+        self.run_("stop")
+        self.until(lambda s: s["stopped"])
+        self.assertEqual(self.tabs(), [log], "it is there to be read")
 
     # -- the copy of the project
 
@@ -545,6 +631,14 @@ class Test(unittest.TestCase):
         time.sleep(1.5)
         lock.unlink()
         self.assertEqual([r["outcome"] for r in self.job(id, "done")["results"]], ["done"], "it waits for the other one")
+
+    def test_a_job_begins_with_what_is_on_the_remote(self):
+        """Not with what the user has committed, and also when they have not fetched the news."""
+        subprocess.run("git clone -q r.git other && cd other && echo new > a.txt && git commit -qam x && git push -q origin main"
+                       " && cd ../shop && echo x > b.txt && git add b.txt && git commit -qm mine", shell=True, check=True, cwd=self.d, env=self.env)
+        id = self.begin({**HOOK, "needs": ["input"], "run": "cat a.txt; ls"})
+        self.job(id, "done")
+        self.assertEqual(self.out(id), "new\na.txt\n")
 
     def test_unseen(self):
         f = self.file("p", ONLY)
@@ -618,6 +712,15 @@ class Test(unittest.TestCase):
         self.job(self.begin(self.CALL, self.LAST, answers=[{}]), "done")
         prompt = self.calls()[0]["prompt"]
         self.assertEqual(("SECOND" in prompt, "FIRST" in prompt), (True, False), "without `gives` it is the result of the last step")
+
+    def test_agents_of_a_called_pipeline_get_the_tmpdir_of_the_job(self):
+        make = lambda name: {"sh": f"mktemp -d \"$TMPDIR/x.XXXXXX\" > \"$FAKE/{name}\""}  # on a Mac `mktemp -d` alone does not look at TMPDIR
+        self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
+        self.job(self.begin(ONLY, self.CALL, answers=[make("tmp-a"), make("tmp-b")]), "done")
+        a, b = [(self.d / name).read_text().strip() for name in ("tmp-a", "tmp-b")]
+        self.assertTrue(a and b, "each agent could make a folder there")
+        self.assertEqual(Path(a).parent, Path(b).parent)
+        self.assertEqual([Path(x).exists() for x in (a, b)], [False, False], "they go with the job")
 
     def test_a_restart_inside_a_called_pipeline(self):
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)

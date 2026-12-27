@@ -3,7 +3,7 @@
 
 use crate::job::{Job, Outcome, clip};
 use crate::json::{pairs, text, texts};
-use crate::{copy, folders};
+use crate::{copy, folders, json};
 use regex_lite::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// How long a command may clean up after itself when it is stopped.
-const GRACE: Duration = Duration::from_secs(5);
+pub const GRACE: Duration = Duration::from_secs(5);
 
 /// How often to look whether a command is over.
 pub const LOOK: Duration = Duration::from_millis(50);
@@ -63,6 +63,61 @@ pub fn program(name: &str) -> Command {
     command
 }
 
+/// Before the PATH that the login shell prints, as it may print other things too.
+const MARK: &str = "pipeflows-path:";
+
+/// The PATH that we were started with.
+pub fn own_path() -> OsString {
+    std::env::var_os("PATH").unwrap_or("/usr/bin:/bin".into())
+}
+
+/// What the login shell of the user said about its PATH, for `path`.
+fn shell_path_file() -> PathBuf {
+    folders::home().join("path.json")
+}
+
+/// A Mac starts the service without the PATH of the user's shell. So the service asks that shell once and keeps the answer.
+/// Without an answer, that of the last time stays.
+pub fn learn_path(stop: &AtomicBool) {
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty());
+    let shell = shell.unwrap_or("/bin/zsh".into());
+    let log = folders::home().join("path.log");
+    let kept = ask_shell(&shell, &log, 20.0 / 60.0, stop)
+        .map_err(|e| e.to_string())
+        .and_then(|path| path.ok_or("no answer".into()))
+        .and_then(|path| json::write(&shell_path_file(), &path.into()));
+    if let Err(why) = kept {
+        eprintln!("The PATH of the login shell {shell} is not known: {why}");
+    }
+}
+
+/// The PATH in the login shell of the user. The shell gets so many minutes and no input. All that it prints is in the log.
+fn ask_shell(
+    shell: &str,
+    log: &Path,
+    minutes: f64,
+    stop: &AtomicBool,
+) -> io::Result<Option<String>> {
+    let mut command = program(shell);
+    command
+        .args(["-lic", &format!("printf '\\n{MARK}%s\\n' \"$PATH\"")])
+        .env("PATH", own_path()) // else folders of the last answer would never go away
+        .stdin(Stdio::null());
+    // An interactive shell wants the terminal, and stops when it may not have it. In a session of its own there is none.
+    // SAFETY: setsid may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        })
+    };
+    // However it ended: it may have answered before.
+    wait(command, File::create(log)?, minutes, stop)?;
+    let printed = read_ends(log, 0)?;
+    let mut answers = printed.lines().filter_map(|l| l.strip_prefix(MARK));
+    Ok(answers.rfind(|path| !path.is_empty()).map(String::from))
+}
+
 /// The PATH of the user, where `pipeflows` is too, with more folders before it.
 /// It fails when a folder has a colon in its name, as that one cannot be in a PATH at all.
 pub fn path(before: &[&Path]) -> Result<OsString, JoinPathsError> {
@@ -70,8 +125,12 @@ pub fn path(before: &[&Path]) -> Result<OsString, JoinPathsError> {
     let mut folders: Vec<PathBuf> = before.iter().map(|f| f.into()).collect();
     folders.extend([".cargo/bin", ".bun/bin", ".local/bin"].map(|f| home.join(f)));
     folders.push(folders::home());
-    let path = std::env::var_os("PATH").unwrap_or("/usr/bin:/bin".into());
-    folders.extend(std::env::split_paths(&path));
+    // Only on a Mac there is such a file.
+    let of_shell = json::read(&shell_path_file()).unwrap_or_default();
+    if let Some(path) = of_shell.as_str() {
+        folders.extend(std::env::split_paths(path));
+    }
+    folders.extend(std::env::split_paths(&own_path()));
     std::env::join_paths(folders)
 }
 
@@ -150,7 +209,7 @@ pub struct Task {
     pub setups: Vec<Value>,
     log: PathBuf,
     pub minutes: f64,
-    stop: Arc<AtomicBool>,
+    pub stop: Arc<AtomicBool>,
 }
 
 /// Why a run ended before the command of its step did.
@@ -190,6 +249,16 @@ impl From<io::Error> for Broken {
 impl From<String> for Broken {
     fn from(why: String) -> Broken {
         Broken::Error(why)
+    }
+}
+
+/// For those who only tell why.
+impl From<Broken> for String {
+    fn from(broken: Broken) -> String {
+        match broken {
+            Broken::Stopped => "It was stopped".into(),
+            Broken::Late(why) | Broken::Error(why) => why,
+        }
     }
 }
 
@@ -240,12 +309,20 @@ impl Task {
         Ok(answer(&self.step, code, &output))
     }
 
+    /// The variables that every step of a job gets, whether a command or an agent does it.
+    pub fn variables(&self) -> [(&'static str, String); 2] {
+        [
+            ("TMPDIR", folders::tmp(&self.root).display().to_string()),
+            // By this `pipeflows hook` knows who pulls.
+            ("PIPEFLOWS_JOB", self.id.clone()),
+        ]
+    }
+
     /// Gives a command what all commands of a job find around them, and the folder where it works.
     pub fn at(&self, folder: &Path, mut command: Command) -> Command {
         command
             .current_dir(folder)
-            .env("TMPDIR", folders::tmp(&self.root))
-            .env("PIPEFLOWS_JOB", &self.id)
+            .envs(self.variables())
             .stdin(Stdio::null())
             .process_group(0);
         command
@@ -406,6 +483,40 @@ pub fn as_text(output: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Asks a script in the place of the login shell. It gets a second.
+    fn ask(name: &str, script: &str) -> Option<String> {
+        let d = std::env::temp_dir().join(format!("pipeflows-{name}-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let shell = d.join("shell");
+        fs::write(&shell, format!("#!/bin/bash\n{script}\n")).unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        let stop = AtomicBool::new(false);
+        let answer = ask_shell(shell.to_str().unwrap(), &d.join("log"), 1.0 / 60.0, &stop).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        answer
+    }
+
+    #[test]
+    fn the_login_shell_says_its_path() {
+        // Like a real one: `-lic` and the command, after what the files of the user do and print.
+        let real = r#"[ "$1" = -lic ] || exit 1
+            echo Welcome; echo oh >&2; cat; printf 'no end of line'
+            PATH="/opt/my tools/bin:/usr/bin:/bin"; eval "$2"; echo Bye; exit 3"#;
+        let path = Some("/opt/my tools/bin:/usr/bin:/bin".to_string());
+        assert_eq!(ask("real", real), path);
+        assert_eq!(ask("other", "echo Welcome; echo /usr/bin"), None);
+        assert_eq!(ask("empty", "PATH=; eval \"$2\""), None);
+
+        let began = Instant::now();
+        assert_eq!(ask("silent", "sleep 60"), None);
+        assert_eq!(
+            ask("stays", "PATH=/a:/bin; eval \"$2\"; sleep 60"),
+            Some("/a:/bin".into())
+        );
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
 
     #[test]
     fn a_result_is_the_exit_code_and_what_was_printed() {

@@ -5,10 +5,10 @@ use crate::awake::Awake;
 use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
-use crate::job::{By, Job, Outcome, Refusal, Run, Status, Tab, clip, now};
+use crate::job::{By, Job, Outcome, Refusal, Run, Status, clip, now};
 use crate::json::{has, list, text, texts};
 use crate::timers::Switch;
-use crate::{card, copy, folders, herdr, job, json, pipeline, prices, state, timers};
+use crate::{clear, copy, folders, herdr, job, json, notice, pipeline, prices, state, tab, timers};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -68,8 +68,24 @@ pub struct Control {
     pub until: f64,
 }
 
-/// What the thread of a run says: the id of its job, its ticket, and the news.
-type Message = (String, u64, News);
+/// What a thread tells the service.
+enum Message {
+    /// About a run: the id of its job, its ticket, and the news.
+    Run(String, u64, News),
+    /// About the copy of the project that belongs to a job.
+    Copy {
+        job: String,
+        /// How much has changed in it, if git could say it.
+        files: Option<String>,
+        /// It is cleared up with these tabs and the TMPDIR, and this is what the user has to know of what stays.
+        cleared: Option<Vec<String>>,
+        tabs: Vec<String>,
+    },
+    /// The last screen of an agent is in its log, or could not be read. With the id of the job that the user started.
+    Screen(String),
+    /// The tab with this address, of a `try` that came too late, is closed. False: Herdr was away for too long.
+    Closed(String, bool),
+}
 
 struct Service {
     settings: Settings,
@@ -82,6 +98,17 @@ struct Service {
     /// The jobs whose `ended` commands are given to `beside`.
     leaving: HashSet<String>,
     awake: Awake,
+    /// The jobs that the user started where the screen of an agent is read now. Until that is done no step of them begins,
+    /// as it could take the tab, and none is cleared up.
+    reading: HashSet<String>,
+    /// The tabs of a `try` that came after its job was cleared up, by address. None: a thread closes it now.
+    closing: HashMap<String, Option<bool>>,
+    /// The copies where a run has ended since git was last asked about them, by the job that the user started.
+    touched: HashSet<String>,
+    /// Those that a thread asks git about, or clears up, now.
+    at_git: HashSet<String>,
+    /// Ends both.
+    stop_git: Arc<AtomicBool>,
     control: Control,
     /// All timers of all known projects, as their files say now.
     timetable: Vec<Value>,
@@ -101,8 +128,11 @@ pub fn serve() -> Result<String, String> {
     let lock = File::create(home.join("lock")).map_err(|e| format!("cannot make the lock: {e}"))?;
     lock.try_lock()
         .map_err(|e| format!("a service runs in {} already ({e})", home.display()))?;
-    let mut service = Service::load()?;
     end_by_signals();
+    if cfg!(target_os = "macos") {
+        command::learn_path(&ENDING); // before the first command runs
+    }
+    let mut service = Service::load()?;
     // Beside the work, as it may read a lot. It ends with the service.
     std::thread::spawn(|| {
         loop {
@@ -120,12 +150,19 @@ pub fn serve() -> Result<String, String> {
     }
     let asked = Instant::now();
     let is_late = || asked.elapsed() > Duration::from_secs(10);
+    // Git was asked to stop by then. If it does not, or a big folder is deleted, the next service goes on with that.
+    let is_too_late = || asked.elapsed() > Duration::from_secs(17);
     // Herdr may not answer the thread of an agent. Nobody has to wait for that.
     let is_open = |id: &String, s: &Service| !s.jobs[id].is_by_agent() || !is_late();
-    while service.running.keys().any(|id| is_open(id, &service)) || service.beside.left > 0 {
+    while service.running.keys().any(|id| is_open(id, &service))
+        || service.beside.left > 0
+        || !service.reading.is_empty() && !is_late()
+        || !service.at_git.is_empty() && !is_too_late()
+    {
         if is_late() {
             // Only the `ended` commands run again with the next service, so all had some time to finish.
             service.beside.stop.store(true, Ordering::Relaxed);
+            service.stop_git.store(true, Ordering::Relaxed);
         }
         let ended = service.tick(Duration::from_millis(100), false);
         result = result.and(ended);
@@ -234,6 +271,11 @@ impl Service {
             beside: Beside::new(),
             leaving: HashSet::new(),
             awake: Awake::default(),
+            reading: HashSet::new(),
+            closing: HashMap::new(),
+            touched: HashSet::new(),
+            at_git: HashSet::new(),
+            stop_git: Arc::default(),
             control,
             timetable: vec![],
             saved_switches: switches.clone(),
@@ -294,6 +336,7 @@ impl Service {
         self.forget();
         self.save()?;
         if starts {
+            self.look_after_copies();
             self.leave();
         }
         // Only now, or a crash could lose what they said.
@@ -388,22 +431,17 @@ impl Service {
                 self.cancel(job, "");
                 return Ok(true);
             }
-            // It is closed with the job. No step can have this id.
-            "log" => {
-                let address = text(command, "address").into();
-                let tab = Tab {
-                    address,
-                    ..Tab::default()
-                };
-                job.tabs.insert(inbox::LOG.into(), tab);
-            }
-            "try" => {
-                let address = text(command, "address");
-                if job.top(&self.jobs).is_over() {
-                    // The other tabs of the job are closed already.
-                    herdr::close(&[address]);
+            // The user has opened it. It is closed when the job ends.
+            "tab" => {
+                let (which, address) = (text(command, "which"), text(command, "address"));
+                let top = job.top(&self.jobs);
+                if top.is_over() && which == tab::LOG {
+                    return Ok(true); // it stays open, as it is there to be read
                 }
-                job.try_tab = address.into();
+                if top.is_over() && !top.is_clearing {
+                    return Ok(self.close_late(&job, address));
+                }
+                job.user_tabs.insert(which.into(), address.into());
             }
             "hand-in" | "plan" => {
                 if !job.takes(command["ticket"].as_u64().unwrap_or(0)) {
@@ -425,6 +463,32 @@ impl Service {
         }
         self.jobs.insert(job.id.clone(), job);
         Ok(true)
+    }
+
+    /// Closes the tab of a `try` whose job is cleared up already. False: that is not done yet. Its command stays in the inbox until
+    /// then, so that the next service knows of it too.
+    fn close_late(&mut self, job: &Job, address: &str) -> bool {
+        match self.closing.get(address) {
+            None => {
+                self.closing.insert(address.into(), None);
+                let (address, sender) = (address.to_string(), self.sender.clone());
+                std::thread::spawn(move || {
+                    let is_closed = herdr::close(&[&address]);
+                    let _ = sender.send(Message::Closed(address, is_closed));
+                });
+                false
+            }
+            Some(None) => false,
+            Some(Some(is_closed)) => {
+                if !is_closed {
+                    let text =
+                        "Herdr does not answer, so the tab with what you tried may still be open";
+                    self.tell(job, text, "you");
+                }
+                self.closing.remove(address);
+                true
+            }
+        }
     }
 
     fn begin(&mut self, job: Job) {
@@ -490,9 +554,10 @@ impl Service {
     /// would push out all else.
     fn forget(&mut self) {
         // When something of its copy is left, the user has to know of it.
-        let is_gone = |id: &str| !folders::work(id).exists() && !folders::old(id).exists();
+        let folders = |id: &str| [folders::work(id), folders::old(id), folders::tmp(id)];
+        let is_gone = |id: &str| !folders(id).iter().any(|f| f.exists());
         let jobs = self.jobs.values();
-        let jobs = jobs.filter(|j| j.found_nothing() && is_gone(&j.id));
+        let jobs = jobs.filter(|j| j.found_nothing() && !j.is_clearing && is_gone(&j.id));
         let ids: Vec<String> = jobs.map(|j| j.id.clone()).collect();
         for id in ids {
             self.jobs.remove(&id);
@@ -548,9 +613,10 @@ impl Service {
                 ..job::Start::default()
             };
             match job::make(&start) {
-                Ok(job) => {
+                Ok(mut made) => {
+                    made.pulled_by = job.map(|j| j.root.clone());
                     say(&format!("The hook {hook} starts {name}"), "plain");
-                    jobs.push(job);
+                    jobs.push(made);
                 }
                 Err(why) => {
                     let text = format!("The hook {hook} did not start {name}: {why}");
@@ -607,7 +673,9 @@ impl Service {
 
     /// Runs the `ended` commands of the jobs that are over, beside the work. The disk knows by now that they are over.
     fn leave(&mut self) {
-        let mut over: Vec<&Job> = self.jobs.values().filter(|j| j.is_leaving).collect();
+        let over = self.jobs.values();
+        let over = over.filter(|j| j.is_leaving && !j.is_clearing);
+        let mut over: Vec<&Job> = over.collect();
         over.sort_by(|a, b| a.since.total_cmp(&b.since)); // a called one ends before its caller
         for job in over {
             if !self.leaving.insert(job.id.clone()) {
@@ -622,6 +690,72 @@ impl Service {
                 .collect();
             self.beside.leave(&job.id, commands);
         }
+    }
+
+    /// Asks git how much a run has changed in the copy of the project, and clears up the jobs that are over. Each in a thread of
+    /// its own, as git and Herdr may hang. The disk knows by now which jobs are over.
+    fn look_after_copies(&mut self) {
+        for job in self.jobs.values().filter(|j| j.id == j.root) {
+            let is_touched = self.touched.contains(&job.id);
+            if job.is_clearing && self.reading.contains(&job.id) {
+                continue; // the tab is still needed
+            }
+            if !(is_touched || job.is_clearing) || !self.at_git.insert(job.id.clone()) {
+                continue; // nothing to ask, or the last answer is not here yet
+            }
+            self.touched.remove(&job.id);
+            let (id, repo, clears) = (job.id.clone(), job.repo.clone(), job.is_clearing);
+            let (stop, sender) = (self.stop_git.clone(), self.sender.clone());
+            let minutes = self.settings.step_minutes;
+            let tabs = self.tabs_of(&job.id);
+            std::thread::spawn(move || {
+                let files = copy::changed(&id, minutes, &stop);
+                let clear = || clear::clear(&id, Path::new(&repo), tabs.clone(), minutes, &stop);
+                let cleared = clears.then(clear).flatten();
+                // Nobody listens any more when the service has ended.
+                let _ = sender.send(Message::Copy {
+                    job: id,
+                    files,
+                    cleared,
+                    tabs,
+                });
+            });
+        }
+    }
+
+    /// The tabs of a job that the user started and of all that it called, also those that the user has opened.
+    fn tabs_of(&self, root: &str) -> Vec<String> {
+        let mut tabs = vec![];
+        for job in self.jobs.values().filter(|j| j.root == root) {
+            tabs.extend(job.tabs.values().map(|t| t.address.clone()));
+            tabs.extend(job.user_tabs.values().cloned());
+        }
+        tabs
+    }
+
+    /// What a thread has found out about the copy of a job, and whether it has cleared the job up, with these tabs.
+    fn copy_seen(
+        &mut self,
+        id: &str,
+        files: Option<String>,
+        cleared: Option<Vec<String>>,
+        tabs: &[String],
+    ) {
+        self.at_git.remove(id);
+        let Some(mut job) = self.jobs.get(id).cloned() else {
+            return;
+        };
+        if let Some(files) = files {
+            job.files = files;
+        }
+        // The user may have opened one more meanwhile. Then it is cleared up once more, and says again what stays.
+        if let Some(stays) = cleared.filter(|_| self.tabs_of(id) == tabs) {
+            for text in stays {
+                self.tell(&job, &text, "you");
+            }
+            job.is_clearing = false;
+        }
+        self.jobs.insert(job.id.clone(), job);
     }
 
     /// The jobs with this status, those first that were started first. A called pipeline is as old as the job that the user started.
@@ -707,6 +841,7 @@ impl Service {
             let (id_of_step, title) = (text(&step, "id"), text(&step, "title"));
             match job.child(&self.jobs).cloned() {
                 None if job.is_being_cancelled() => self.finish(&mut job, Status::Cancelled),
+                None if job.waits_for_copy_of(&self.jobs).is_some() => {}
                 None => {
                     let id = job.id_of_child();
                     match job::call(&job, id.clone()) {
@@ -788,6 +923,7 @@ impl Service {
     fn ask(&mut self) {
         let mut asking: Vec<Job> = self.jobs.values().cloned().collect();
         asking.retain(|j| j.status == Status::Queued && j.steps[j.at]["kind"] == "human");
+        asking.retain(|j| j.waits_for_copy_of(&self.jobs).is_none());
         for mut job in asking {
             let step = job.steps[job.at].clone();
             let needs = texts(&step, "needs");
@@ -842,11 +978,17 @@ impl Service {
         let taken = self.running.keys().filter(is_working).count();
         let mut free = (self.settings.max_parallel as usize).saturating_sub(taken);
         for mut job in self.by_age(Status::Queued) {
+            if job.waits_for_copy_of(&self.jobs).is_some() {
+                continue; // it takes no place
+            }
             if !job.is_talk() {
                 if free == 0 {
                     continue;
                 }
                 free -= 1;
+            }
+            if self.reading.contains(&job.root) {
+                continue; // it keeps its place, as this is over in a moment
             }
             job.status = Status::Working;
             job.since = now();
@@ -894,7 +1036,7 @@ impl Service {
         let task = Task::new(job, self.settings.step_minutes, stop);
         let (id, ticket, sender) = (job.id.clone(), job.ticket, self.sender.clone());
         // Nobody listens any more when the service ends.
-        let tell = move |news| _ = sender.send((id.clone(), ticket, news));
+        let tell = move |news| _ = sender.send(Message::Run(id.clone(), ticket, news));
         if job.is_by_agent() {
             // A talk may change what the job is about.
             let knows_about = !job.is_talk() && !job.top(&self.jobs).about.is_empty();
@@ -905,8 +1047,25 @@ impl Service {
         }
     }
 
-    /// Does what the news of a run mean for its job.
-    fn hear(&mut self, (id, ticket, news): Message) {
+    /// Does what the news of a thread mean for its job.
+    fn hear(&mut self, message: Message) {
+        let (id, ticket, news) = match message {
+            Message::Run(id, ticket, news) => (id, ticket, news),
+            Message::Copy {
+                job,
+                files,
+                cleared,
+                tabs,
+            } => return self.copy_seen(&job, files, cleared, &tabs),
+            Message::Screen(root) => {
+                self.reading.remove(&root);
+                return;
+            }
+            Message::Closed(address, is_closed) => {
+                self.closing.insert(address, Some(is_closed));
+                return;
+            }
+        };
         let job = self.jobs.get(&id).filter(|j| j.ticket == ticket);
         let (Some(mut job), Some(run)) = (job.cloned(), self.running.get_mut(&id)) else {
             return; // the service is done with this run
@@ -970,17 +1129,24 @@ impl Service {
         let step = text(&job.steps[job.at], "id");
         if job.is_by_agent()
             && let Some(tab) = job.tabs.get(step).filter(|t| job.has_its_work(t))
-            && let Ok(screen) = herdr::read(&tab.address, 5)
-            && let Ok(mut log) = File::options().append(true).create(true).open(&run.log)
         {
-            let _ = log.write_all(screen.as_bytes());
+            // Beside the work, as Herdr may not answer.
+            self.reading.insert(job.root.clone());
+            let (address, root) = (tab.address.clone(), job.root.clone());
+            let sender = self.sender.clone();
+            std::thread::spawn(move || {
+                if let Ok(screen) = herdr::read(&address, 5)
+                    && let Ok(mut log) = File::options().append(true).create(true).open(&run.log)
+                {
+                    let _ = log.write_all(screen.as_bytes());
+                }
+                let _ = sender.send(Message::Screen(root));
+            });
         }
         let session = job.tabs.get(step).map(|t| t.session.clone());
         let session = session.unwrap_or_default();
         let step = step.to_string();
-        if let Some(files) = copy::changed(&job.root) {
-            self.top(job).files = files;
-        }
+        self.touched.insert(job.root.clone());
         job.runs.push(Run {
             step,
             outcome,
@@ -1322,26 +1488,7 @@ impl Service {
             // The copy, the TMPDIR and the tabs belong to the job that the user started.
             return;
         }
-        let called = self.jobs.values();
-        let called = called.filter(|j| j.root == job.id && j.id != job.id);
-        let mut tabs: Vec<&str> = vec![];
-        for job in called.chain([&*job]) {
-            tabs.extend(job.tabs.values().map(|t| t.address.as_str()));
-            tabs.extend(Some(job.try_tab.as_str()).filter(|t| !t.is_empty()));
-        }
-        if !herdr::close(&tabs) {
-            let text = "Herdr does not answer, so tabs of its agents may still be open";
-            self.tell(job, text, "you");
-        }
-        for text in copy::remove(&job.id, Path::new(&job.repo)) {
-            self.tell(job, &text, "you");
-        }
-        let tmp = folders::tmp(&job.id);
-        if tmp.exists()
-            && let Err(e) = fs::remove_dir_all(&tmp)
-        {
-            eprintln!("{} stays: {e}", tmp.display());
-        }
+        job.is_clearing = true; // `look_after_copies` does it
     }
 
     /// Asks the user what to do.
@@ -1358,6 +1505,7 @@ impl Service {
     }
 
     /// Makes the job wait for the user. Each card also offers to cancel. `said` is the main part of what they read, with its heading.
+    /// The state puts the rest around it, as git may say only later how much has changed.
     fn card(
         &mut self,
         job: &mut Job,
@@ -1373,15 +1521,16 @@ impl Service {
             "the job"
         };
         options.push(option("cancel", &format!("Cancel {whole}")));
-        let brief = card::brief(&self.jobs, job, &options, said);
         job.status = Status::Waiting;
         job.since = now();
         job.cards += 1;
         job.card = Some(json!({
-            "id": job.cards, "kind": kind, "ask": ask, "why": why, "brief": brief, "options": options,
+            "id": job.cards, "kind": kind, "ask": ask, "why": why, "options": options,
+            "said": {"title": said.0, "text": said.1},
         }));
         self.tell(job, ask, "you");
         self.event(job, "waiting", ask);
+        notice::show(&format!("{}: needs you", job.project), ask);
     }
 
     /// Writes what has changed. The state comes last, so that whoever reads it finds the rest.

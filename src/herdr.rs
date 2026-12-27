@@ -169,7 +169,7 @@ fn kill(address: &str) -> Result<(), Trouble> {
 }
 
 /// Asks again for some seconds while Herdr is away, as when it starts again.
-fn again(ask: impl Fn() -> Result<(), Trouble>) -> Result<(), Trouble> {
+pub fn again<T>(ask: impl Fn() -> Result<T, Trouble>) -> Result<T, Trouble> {
     let began = Instant::now();
     loop {
         match ask() {
@@ -191,12 +191,12 @@ pub fn interrupt(address: &str) -> bool {
 }
 
 /// Ends the programs in these tabs. False: Herdr was away for too long, and some may live on.
-pub fn close(addresses: &[&str]) -> bool {
+pub fn close(addresses: &[impl AsRef<str> + Sync]) -> bool {
     let close = |address: &str| !matches!(again(|| kill(address)), Err(Trouble::Away(_)));
     std::thread::scope(|scope| {
         let all: Vec<_> = addresses
             .iter()
-            .map(|a| scope.spawn(move || close(a)))
+            .map(|a| scope.spawn(move || close(a.as_ref())))
             .collect();
         all.into_iter().all(|one| one.join().unwrap_or(false))
     })

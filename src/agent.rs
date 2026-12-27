@@ -6,7 +6,7 @@ use crate::herdr::{self, Look, Trouble};
 use crate::job::{Job, Outcome, Tab};
 use crate::json::text;
 use crate::service::Settings;
-use crate::{folders, prompt};
+use crate::{folders, prompt, tab};
 use regex_lite::Regex;
 use std::fs;
 use std::io::Read;
@@ -159,11 +159,9 @@ impl Agent {
         let resumes = is_claude && !is_fresh && is_kept(&old.session);
         let message = self.message(resumes)?;
         let tmp = folders::tmp(&self.job.root).display().to_string();
-        let mut argv = vec![
-            "env".into(),
-            format!("TMPDIR={tmp}"),
-            format!("CLAUDE_CODE_TMPDIR={tmp}"),
-        ];
+        let mut argv = vec!["env".into(), format!("CLAUDE_CODE_TMPDIR={tmp}")];
+        let variables = self.task.variables().into_iter();
+        argv.extend(variables.map(|(name, value)| format!("{name}={value}")));
         let mut session = String::new();
         if is_claude {
             session = if resumes { old.session } else { new_session()? };
@@ -182,20 +180,17 @@ impl Agent {
             argv.extend(words);
         }
 
-        let space = format!("pl-{}", self.job.root);
-        let tab = format!("pl-{}-{id}", self.job.id);
-        let name = name(&format!("{}/{id}", self.job.id));
+        let names = tab::names(&self.job, &id);
         let work = self.task.work.clone();
         let started = self
-            .patient(|| herdr::start(&name, &space, &tab, &work, &argv))
+            .patient(|| herdr::start(&names.name, &names.space, &names.id, &work, &argv))
             .and_then(|address| Ok((self.patient(|| herdr::pid(&address, &argv))?, address)));
         if let Err(Broken::Stopped) = started {
             // It may be at work already, and nobody would know its tab.
-            herdr::close(&[&name]);
+            herdr::close(&[&names.name]);
         }
         let (pid, address) = started?;
-        let title = self.job.title.chars().take(40).collect();
-        herdr::name(space, title, tab, self.title.clone());
+        herdr::name(names.space, names.title, names.id, self.title.clone());
         self.tab = Tab {
             address,
             pid,
@@ -409,17 +404,6 @@ fn limit(screen: &str) -> Option<String> {
     words.is_match(&end).then_some(end)
 }
 
-/// The name of the tab of a step in Herdr, which takes 32 characters at most. The same one after a crash, so that the agent which that left
-/// behind is replaced and not doubled. Each data folder has its own names.
-pub fn name(step: &str) -> String {
-    let text = format!("{}/{step}", folders::home().display());
-    // FNV-1a: short, and the same in every version of this program.
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("pl-{hash:016x}")
-}
-
 /// Whether Claude Code still has this conversation.
 fn is_kept(session: &str) -> bool {
     if session.is_empty() {
@@ -461,15 +445,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_session_is_a_uuid_and_a_name_fits_into_herdr() {
+    fn a_session_is_a_uuid() {
         let session = new_session().unwrap_or_default();
         let hex = "[0-9a-f]";
         let uuid = format!("{hex}{{8}}-{hex}{{4}}-4{hex}{{3}}-[89ab]{hex}{{3}}-{hex}{{12}}");
         assert!(crate::json::fits(&session, &uuid), "{session}");
-        assert!(crate::json::fits(
-            &name("a-very-long-job-0123/a-very-long-step"),
-            "[a-z0-9-]{1,32}"
-        ));
     }
 
     #[test]
