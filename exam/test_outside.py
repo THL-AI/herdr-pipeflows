@@ -650,6 +650,16 @@ class Test(unittest.TestCase):
         self.pick(a, "yes")
         self.card(b)
 
+    def test_single_pipelines_of_two_projects_do_not_wait_for_each_other(self):
+        f = self.file("deploy", {**self.YES, "needs": ["input"]}, single=True)
+        shutil.copytree(self.repo, self.d / "bakery")
+        self.serve()
+        a, b = self.run_("start", "--file", f, "a"), self.run_("start", "--file", self.d / "bakery/.pipeflows/deploy.json", "b")
+        self.card(a)
+        self.card(b)
+        s = self.state()
+        self.assertEqual({(c["job"], c["project"]) for c in s["cards"]}, {(a, "shop"), (b, "bakery")}, "the first still waits for its answer")
+
     # -- beside the work, hooks and timers
 
     def test_commands_beside_the_work(self):
