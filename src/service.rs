@@ -1,6 +1,7 @@
 //! `pipeflows serve`: the only one that changes jobs. It takes commands from the inbox, runs the steps and writes the state.
 
 use crate::agent::{Agent, Need, News};
+use crate::beside::Beside;
 use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
 use crate::job::{Job, Outcome, Refusal, Run, Status, Tab, clip, now};
@@ -74,6 +75,7 @@ struct Service {
     /// The jobs as they are on the disk.
     saved: BTreeMap<String, Job>,
     running: HashMap<String, Running>,
+    beside: Beside,
     control: Control,
     feed: Vec<Value>,
     /// What stands in `state.json` but its time, and when it was written.
@@ -108,7 +110,12 @@ pub fn serve() -> Result<String, String> {
     let asked = Instant::now();
     let is_late = || asked.elapsed() > Duration::from_secs(10);
     // Herdr may not answer the thread of an agent. Nobody has to wait for that.
-    while (service.running.keys()).any(|id| !service.jobs[id].is_by_agent() || !is_late()) {
+    let is_open = |id: &String, s: &Service| !s.jobs[id].is_by_agent() || !is_late();
+    while service.running.keys().any(|id| is_open(id, &service)) || service.beside.left > 0 {
+        if is_late() {
+            // Nobody runs these again, so they had some time to finish.
+            service.beside.stop.store(true, Ordering::Relaxed);
+        }
         let ended = service.tick(Duration::from_millis(100), false);
         result = result.and(ended);
     }
@@ -201,6 +208,7 @@ impl Service {
             jobs,
             saved,
             running: HashMap::new(),
+            beside: Beside::new(),
             control,
             feed: feed.as_array().cloned().unwrap_or_default(),
             shown: (Value::Null, 0.0),
@@ -225,6 +233,12 @@ impl Service {
         let taken = self.inbox();
         if let Ok(message) = message {
             self.hear(message);
+        }
+        while let Some(ended) = self.beside.next_ended() {
+            if let Some(job) = self.jobs.get(&ended.job).cloned() {
+                let level = if ended.is_good { "plain" } else { "back" };
+                self.tell(&job, &ended.text, level);
+            }
         }
         self.end_cancelled();
         self.calls();
@@ -445,6 +459,37 @@ impl Service {
         self.feed.truncate(200);
     }
 
+    /// Something has happened in this job: does what its pipeline, and those that called it, have for that in `on`.
+    /// `done` and `ended` are only about the job itself, as for its caller the work goes on.
+    fn event(&mut self, job: &Job, when: &str, what: &str) {
+        let mut next = Some(job.clone());
+        while let Some(job) = next {
+            for entry in job.on.iter().filter(|e| e["when"] == when) {
+                if has(entry, "hook") {
+                    let value = |name: &Value| {
+                        let value = job.results.get(name.as_str().unwrap_or(""));
+                        value.cloned().unwrap_or_default()
+                    };
+                    let with = json::pairs(entry, "with").into_iter();
+                    let with = with
+                        .map(|(name, from)| (name.into(), value(from)))
+                        .collect();
+                    self.pull(text(entry, "hook"), &job.repo, &with, "", Some(&job));
+                } else {
+                    let mut command = command::bash(entry, &job.results);
+                    command
+                        .current_dir(&job.repo)
+                        .env("PIPEFLOWS_JOB", &job.id)
+                        .env("EVENT_TEXT", what)
+                        .env("EVENT_PIPELINE", &job.pipeline);
+                    self.beside.add(&job.id, text(entry, "title"), command);
+                }
+            }
+            let is_its_own = when == "done" || when == "ended";
+            next = job.caller(&self.jobs).filter(|_| !is_its_own).cloned();
+        }
+    }
+
     /// Starts the pipelines that are called, and goes on with the caller when one is over.
     fn calls(&mut self) {
         let mut calling: Vec<Job> = self.jobs.values().cloned().collect();
@@ -462,6 +507,7 @@ impl Service {
                             self.tell(&child, &text, "plain");
                             job.children.insert(id_of_step.into(), id.clone());
                             self.jobs.insert(id, child);
+                            self.event(&job, "started", title);
                         }
                         Err(why) => {
                             let ask = format!("{title} could not be called. Try again?");
@@ -1034,6 +1080,9 @@ impl Service {
             job.passed.remove(text(s, "id"));
         }
         job.forget_after(to);
+        // What a command says about its end begins with the title already.
+        let what = short.strip_prefix(&format!("{title}: ")).unwrap_or(&short);
+        self.event(job, "back", &format!("{title}: {what}"));
         if !by_user {
             let text = format!("{title} sent it back to {}", text(&job.steps[to], "title"));
             self.tell(job, &text, "back");
@@ -1053,6 +1102,15 @@ impl Service {
             _ => ("is finished", "good"),
         };
         self.tell(job, &format!("{} {what}", job.pipeline), level);
+        if status == Status::Done && job.refused.is_none() {
+            self.event(job, "done", "done");
+        }
+        let end = if status == Status::Done {
+            "done"
+        } else {
+            "cancelled"
+        };
+        self.event(job, "ended", end);
         if job.parent.is_some() {
             // The copy, the TMPDIR and the tabs belong to the job that the user started.
             return;
@@ -1116,6 +1174,7 @@ impl Service {
             "id": job.cards, "kind": kind, "ask": ask, "why": why, "brief": brief, "options": options,
         }));
         self.tell(job, ask, "you");
+        self.event(job, "waiting", ask);
     }
 
     /// Writes what has changed. The state comes last, so that whoever reads it finds the rest.

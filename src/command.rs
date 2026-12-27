@@ -269,7 +269,7 @@ impl Task {
     fn execute(&self, command: Command, minutes: f64) -> Result<(i32, String), Broken> {
         let log = File::options().append(true).open(&self.log)?;
         let before = log.metadata()?.len();
-        match self.wait(command, log, minutes)? {
+        match wait(command, log, minutes, &self.stop)? {
             End::Exit(status) => Ok((exit_code(status), read_ends(&self.log, before)?)),
             End::Late => Err(Broken::Late(format!(
                 "It was stopped after {minutes} minutes"
@@ -277,25 +277,26 @@ impl Task {
             End::Stopped => Err(Broken::Stopped),
         }
     }
+}
 
-    fn wait(&self, mut command: Command, log: File, minutes: f64) -> io::Result<End> {
-        let mut started = Started::new(&mut command, log)?;
-        let began = Instant::now();
-        loop {
-            if let Some(status) = started.over()? {
-                return Ok(End::Exit(status));
-            }
-            let is_stopped = self.stop.load(Ordering::Relaxed);
-            if is_stopped || began.elapsed().as_secs_f64() > minutes * 60.0 {
-                end(&mut started.child)?;
-                return Ok(if is_stopped { End::Stopped } else { End::Late });
-            }
-            std::thread::sleep(LOOK);
+/// Runs a command to its end, for so many minutes at most, or until `stop` is set. Its output goes to the end of `log`.
+pub fn wait(mut command: Command, log: File, minutes: f64, stop: &AtomicBool) -> io::Result<End> {
+    let mut started = Started::new(&mut command, log)?;
+    let began = Instant::now();
+    loop {
+        if let Some(status) = started.over()? {
+            return Ok(End::Exit(status));
         }
+        let is_stopped = stop.load(Ordering::Relaxed);
+        if is_stopped || began.elapsed().as_secs_f64() > minutes * 60.0 {
+            end(&mut started.child)?;
+            return Ok(if is_stopped { End::Stopped } else { End::Late });
+        }
+        std::thread::sleep(LOOK);
     }
 }
 
-enum End {
+pub enum End {
     Exit(ExitStatus),
     Late,
     Stopped,

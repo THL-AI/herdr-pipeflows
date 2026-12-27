@@ -1585,3 +1585,44 @@ fn prices_come_from_all_agents_and_outlive_their_conversations() {
     fs::remove_dir_all(d.join("me")).unwrap();
     look();
 }
+
+/// Commands beside the work have some seconds to finish when the service ends, as no other service runs them again.
+#[test]
+fn what_runs_beside_the_work_when_something_goes_back_and_the_service_ends() {
+    let d = folder("beside");
+    make_repo(&d);
+    let steps = json!([
+        step("make", json!({})),
+        step(
+            "look",
+            json!({"run": "[ -e seen ] || { touch seen; echo bad; exit 1; }", "back": {"to": "make", "max": 1}})
+        ),
+    ]);
+    let on = json!([
+        {"when": "back", "title": "Back", "run": "echo \"$EVENT_PIPELINE, $EVENT_TEXT, $PIPEFLOWS_JOB\" > ../back"},
+        {"when": "ended", "title": "Quick", "run": "sleep 2; touch ../quick"},
+        {"when": "ended", "title": "Slow", "run": "echo $$ > ../pid; sleep 50"},
+        {"when": "ended", "title": "Later", "run": "touch ../later"},
+    ]);
+    let p = json!({"name": "p", "about": "x", "input": "x", "steps": steps, "on": on});
+    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "it"]);
+    assert_eq!(code, 0, "{err}");
+    let mut service = serve(&d);
+    job(&d, id.trim(), "done");
+    service.end("-TERM");
+
+    let back = fs::read_to_string(d.join("back")).unwrap();
+    assert_eq!(back, format!("p, look: failed. bad, {}\n", id.trim()));
+    assert!(d.join("quick").exists() && !d.join("later").exists());
+    let pid = fs::read_to_string(d.join("pid")).unwrap();
+    assert!(!is_alive(pid.trim()), "commands do not outlive the service");
+    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    for text in [
+        "Quick: done",
+        "Slow: failed. The service ended",
+        "Later: failed. The service ended",
+    ] {
+        assert!(state.contains(text), "{text}: {state}");
+    }
+}
