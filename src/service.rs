@@ -5,7 +5,7 @@ use crate::command::{self, Answer, Task};
 use crate::inbox::{self, Parts};
 use crate::job::{Job, Outcome, Run, Status, Tab, clip, now};
 use crate::json::{has, list, text, texts};
-use crate::{copy, folders, herdr, job, json, prices, state};
+use crate::{card, copy, folders, herdr, job, json, prices, state};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -174,12 +174,18 @@ impl Service {
         let saved = jobs.clone();
         let mut at_work = vec![];
         for job in jobs.values_mut().filter(|j| j.is_running()) {
-            job.close_card(); // it comes again when the agent still needs the user
             let tab = job.tabs.get(text(&job.steps[job.at], "id"));
-            if job.is_by_agent() && tab.is_some_and(|t| job.has_its_work(t)) {
+            let is_at_work = job.is_by_agent() && tab.is_some_and(|t| job.has_its_work(t));
+            if is_at_work {
                 // Agents live in Herdr and not in the service: this one went on without it.
-                job.status = Status::Working;
                 at_work.push(job.id.clone());
+            }
+            if is_at_work && job.is_talk() {
+                continue; // its card stays until the talk is over
+            }
+            job.close_card(); // it comes again when the agent still needs the user
+            if is_at_work {
+                job.status = Status::Working;
             } else {
                 // The service before this one had no time to end well.
                 job.status = Status::Queued;
@@ -291,6 +297,14 @@ impl Service {
                 };
                 job.tabs.insert(inbox::LOG.into(), tab);
             }
+            "try" => {
+                let address = text(command, "address");
+                if job.top(&self.jobs).is_over() {
+                    // The other tabs of the job are closed already.
+                    herdr::close(&[address]);
+                }
+                job.try_tab = address.into();
+            }
             "hand-in" | "plan" => {
                 if !job.takes(command["ticket"].as_u64().unwrap_or(0)) {
                     return Err("this step is over".into());
@@ -385,6 +399,16 @@ impl Service {
                         waited: child.waited(&self.jobs),
                         session: String::new(),
                     });
+                    if child.refused.is_none() {
+                        let briefs = child.gives_back().into_iter();
+                        let briefs: Vec<&str> = briefs
+                            .filter_map(|name| Some(child.briefs.get(name)?.as_str()))
+                            .collect();
+                        if !briefs.is_empty() {
+                            let gives = text(&step, "gives").into();
+                            job.briefs.insert(gives, briefs.join("\n\n"));
+                        }
+                    }
                     match &child.refused {
                         _ if job.is_being_cancelled() => self.finish(&mut job, Status::Cancelled),
                         None => self.go_on(&mut job, "", child.answer()),
@@ -440,8 +464,10 @@ impl Service {
                 vec![yes, no],
                 ("What was done", &said),
             );
+            // Before the first run of a command or an agent there is no copy where it could start.
+            let can_try = has(&step, "try") && folders::work(&job.root).exists();
             if let Some(card) = &mut job.card {
-                card["try"] = json!(has(&step, "try"));
+                card["try"] = json!(can_try);
             }
             self.jobs.insert(job.id.clone(), job);
         }
@@ -457,25 +483,46 @@ impl Service {
         // A called pipeline is as old as the job that the user started.
         let age = |j: &Job| self.jobs.get(&j.root).unwrap_or(j).created;
         queued.sort_by(|a, b| age(a).total_cmp(&age(b)));
-        // An agent that waits for the user takes no place.
+        // An agent that waits for the user takes no place, and neither does one that talks with them.
         let is_working = |id: &&String| self.jobs[*id].status == Status::Working;
         let taken = self.running.keys().filter(is_working).count();
-        let free = (self.settings.max_parallel as usize).saturating_sub(taken);
-        for mut job in queued.into_iter().take(free) {
+        let mut free = (self.settings.max_parallel as usize).saturating_sub(taken);
+        for mut job in queued {
+            if !job.is_talk() {
+                if free == 0 {
+                    continue;
+                }
+                free -= 1;
+            }
             job.status = Status::Working;
             job.since = now();
             (job.begun, job.held) = (now(), 0.0);
             job.ticket += 1;
             job.plan.clear();
+            let title = text(&job.steps[job.at], "title").to_string();
+            self.tell(&job, &format!("{title} started"), "plain");
+            if job.is_talk() {
+                self.invite(&mut job, &title);
+            }
             // An agent looks into this file when it hands in, so it has to be there first.
             json::write(&folders::job_file(&job.id), &json!(job))?;
             self.saved.insert(job.id.clone(), job.clone());
             self.run(&job);
-            let title = text(&job.steps[job.at], "title");
-            self.tell(&job, &format!("{title} started"), "plain");
             self.jobs.insert(job.id.clone(), job);
         }
         Ok(())
+    }
+
+    /// The card of a talk. It is there until the agent hands in what both have agreed on.
+    fn invite(&mut self, job: &mut Job, title: &str) {
+        let needs = texts(&job.steps[job.at], "needs").into_iter();
+        let mut given = needs.filter_map(|n| job.results.get(n));
+        let why = Some(&job.feedback).filter(|f| !f.is_empty());
+        let why = why.or(given.find(|t| !t.is_empty())).unwrap_or(&job.title);
+        let why = why.clone();
+        let said = "Open its tab: an agent talks with you there. It hands in the result when you say yes to it, and the job goes on.";
+        let ask = format!("{title}: let's talk");
+        self.card(job, "talk", &ask, &why, vec![], ("What to do", said));
     }
 
     /// Runs the step of a job in a thread of its own. When its agent is at work already, that only watches it.
@@ -495,7 +542,8 @@ impl Service {
         // Nobody listens any more when the service ends.
         let tell = move |news| _ = sender.send((id.clone(), ticket, news));
         if job.is_by_agent() {
-            let knows_about = !self.about(job).is_empty();
+            // A talk may change what the job is about.
+            let knows_about = !job.is_talk() && !job.top(&self.jobs).about.is_empty();
             let agent = Agent::new(task, job, knows_about, self.settings, signals, tell.clone());
             std::thread::spawn(move || tell(agent.run()));
         } else {
@@ -541,6 +589,11 @@ impl Service {
                 options.push(option("go", "Let it go on"));
                 options[0]["primary"] = json!(true);
             }
+            let mut said = vec![];
+            if let Some(doing) = (self.running.get(&job.id)).and_then(|r| state::doing(job, r)) {
+                said.push(format!("- It was at: {doing}"));
+            }
+            said.push("- To answer it or to see more, open its tab".into());
             let why = "Open its tab to see what it does.";
             self.card(
                 job,
@@ -548,7 +601,7 @@ impl Service {
                 &need.ask,
                 why,
                 options,
-                ("Where it is", why),
+                ("Where it is", &said.join("\n")),
             );
         }
     }
@@ -570,8 +623,12 @@ impl Service {
         }
         let session = job.tabs.get(step).map(|t| t.session.clone());
         let session = session.unwrap_or_default();
+        let step = step.to_string();
+        if let Some(files) = copy::changed(&job.root) {
+            self.top(job).files = files;
+        }
         job.runs.push(Run {
-            step: step.into(),
+            step,
             outcome,
             summary: summary.into(),
             start: job.begun,
@@ -601,15 +658,13 @@ impl Service {
         self.close_run(job, outcome, &summary);
         job.close_card();
         if !about.is_empty() {
-            let about = clip(&about, 1200);
             // It is one thing for the whole job, whichever pipeline has found it out.
-            match self.jobs.get_mut(&job.root) {
-                Some(root) if job.id != job.root => root.about = about,
-                _ => job.about = about,
-            }
+            self.top(job).about = clip(&about, 1200);
         }
-        if !brief.is_empty() {
-            let gives = text(&job.steps[job.at], "gives").to_string();
+        let gives = text(&job.steps[job.at], "gives").to_string();
+        if brief.is_empty() {
+            job.briefs.remove(&gives); // an old one would be about the result before this one
+        } else {
             job.briefs.insert(gives, clip(&brief, 3000));
         }
         let text = clip(&result, 20_000);
@@ -624,12 +679,12 @@ impl Service {
         Ok(())
     }
 
-    /// What the whole job is about, or "" when no agent has said it yet.
-    fn about<'a>(&'a self, job: &'a Job) -> &'a str {
-        if job.id == job.root {
-            return &job.about;
+    /// The job that the user started, to change what is one thing for the whole of it.
+    fn top<'a>(&'a mut self, job: &'a mut Job) -> &'a mut Job {
+        match self.jobs.get_mut(&job.root) {
+            Some(top) if job.id != job.root => top,
+            _ => job,
         }
-        self.jobs.get(&job.root).map_or("", |root| &root.about)
     }
 
     /// Moves a job on whose step has ended so.
@@ -827,12 +882,15 @@ impl Service {
             why += &format!("\n\nThe user added: {}", job.reply);
         }
         let short: String = short.chars().take(200).collect();
-        job.returns
-            .push(json!({"from": id, "why": short, "at": now()}));
+        let is_too_often = !by_user && times > step["back"]["max"].as_u64().unwrap_or(0);
+        let goes_to = (!is_too_often).then(|| text(&job.steps[to], "id"));
+        let back =
+            json!({"from": id, "to": goes_to, "why": short, "at": now(), "by_user": by_user});
+        job.returns.push(back);
         job.last_return = Some(
             json!({"from": job.at, "to": to, "times": times, "why": short, "text": clip(&why, 8000)}),
         );
-        if !by_user && times > step["back"]["max"].as_u64().unwrap_or(0) {
+        if is_too_often {
             let ask = format!("{title} failed {times} times. Try once more?");
             return self.stuck(job, &ask, &why);
         }
@@ -867,8 +925,11 @@ impl Service {
         }
         let called = self.jobs.values();
         let called = called.filter(|j| j.root == job.id && j.id != job.id);
-        let tabs = called.chain([&*job]).flat_map(|j| j.tabs.values());
-        let tabs: Vec<&str> = tabs.map(|t| t.address.as_str()).collect();
+        let mut tabs: Vec<&str> = vec![];
+        for job in called.chain([&*job]) {
+            tabs.extend(job.tabs.values().map(|t| t.address.as_str()));
+            tabs.extend(Some(job.try_tab.as_str()).filter(|t| !t.is_empty()));
+        }
         if !herdr::close(&tabs) {
             let text = "Herdr does not answer, so tabs of its agents may still be open";
             self.tell(job, text, "you");
@@ -886,7 +947,12 @@ impl Service {
 
     /// Asks the user what to do.
     fn stuck(&mut self, job: &mut Job, ask: &str, why: &str) {
-        let mut again = with_note("again", "Try again");
+        let is_call = job.steps[job.at]["kind"] == "pipeline";
+        let mut again = if is_call {
+            option("again", "Start it again") // it would not get a note
+        } else {
+            with_note("again", "Try again")
+        };
         again["primary"] = json!(true);
         let said = ("What went wrong", &*clip(why, 1500));
         self.card(job, "stuck", ask, why, vec![again], said);
@@ -908,12 +974,7 @@ impl Service {
             "the job"
         };
         options.push(option("cancel", &format!("Cancel {whole}")));
-        let about = Some(self.about(job)).filter(|a| !a.is_empty());
-        let about = about.unwrap_or(&job.title);
-        let brief = format!(
-            "### What this is about\n\n{about}\n\n### {}\n\n{}",
-            said.0, said.1
-        );
+        let brief = card::brief(&self.jobs, job, &options, said);
         job.status = Status::Waiting;
         job.since = now();
         job.cards += 1;

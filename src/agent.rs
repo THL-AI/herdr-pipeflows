@@ -42,6 +42,8 @@ pub struct Agent {
     job: Job,
     title: String,
     knows_about: bool,
+    /// Its step is a conversation, and has its card already. So nothing pushes the agent, and it asks for no other card.
+    is_talk: bool,
     settings: Settings,
     /// Set when the service does not need this thread any more.
     stop: Arc<AtomicBool>,
@@ -84,6 +86,7 @@ impl Agent {
             tab: job.tabs.get(text(step, "id")).cloned().unwrap_or_default(),
             job: job.clone(),
             knows_about,
+            is_talk: job.is_talk(),
             settings,
             stop,
             halt,
@@ -332,6 +335,8 @@ impl Agent {
                 self.tab.told = self.job.ticket;
                 (self.tell)(News::Tab(self.tab.clone()));
             }
+        } else if self.is_talk {
+            // It is still for as long as the user thinks.
         } else if !["", "working"].contains(&look.state.as_str()) && still > settings.quiet_seconds
         {
             let screen = herdr::read(&self.tab.address, 40)?;
@@ -382,6 +387,9 @@ impl Agent {
     }
 
     fn needs(&mut self, need: Option<Need>) {
+        if self.is_talk {
+            return;
+        }
         if self.need.as_ref().map(|n| n.kind) != need.as_ref().map(|n| n.kind) {
             self.need = need.clone();
             (self.tell)(News::Need(need));

@@ -1,4 +1,5 @@
 mod agent;
+mod card;
 mod check;
 mod command;
 mod copy;
@@ -35,6 +36,7 @@ pipeflows stop                 halts all work on this computer, also after a res
 pipeflows continue             lets it go on
 pipeflows parallel N           how many jobs work at once, 1 to 9
 pipeflows log JOB              shows what its last command prints, in a tab of Herdr
+pipeflows try JOB              starts what the card asks you to look at, in a tab, and prints its address
 pipeflows numbers --file FILE [--last N] [--job JOB] --json
                                what a pipeline takes, as JSON: the average of its last finished jobs, or one job
 pipeflows check FILE           what is wrong in a pipeline file or a timers.json; draws it and remembers its project
@@ -79,6 +81,7 @@ fn main() -> ExitCode {
             _ => return wrong_usage(),
         },
         ["log", job] => inbox::log(job),
+        ["try", job] => inbox::try_it(job),
         [
             "hand-in",
             job,
