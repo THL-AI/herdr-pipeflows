@@ -812,6 +812,65 @@ fn a_remote_that_hangs_holds_up_nobody_else() {
 }
 
 #[test]
+fn a_job_that_waits_for_the_fetch_of_another_one_can_be_cancelled() {
+    let d = folder("fetch-line");
+    make_remote(&d);
+    in_shop(
+        &d,
+        "touch ../hang; git config remote.origin.uploadpack \"echo x >> '$PWD/../fetches'; while [ -e '$PWD/../hang' ]; do sleep 0.05; done; git-upload-pack\"",
+    );
+    let fetches = || {
+        let text = fs::read_to_string(d.join("fetches")).unwrap_or_default();
+        text.lines().count()
+    };
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
+    let first = start(&d, &["true"], &["x"]);
+    let _service = serve(&d);
+    until("the first one fetches", || (fetches() == 1).then_some(()));
+    let second = start(&d, &["true"], &["x"]);
+    let log = d.join(format!("home/logs/{second}/001-s0.log"));
+    until("the second one begins", || log.exists().then_some(()));
+    std::thread::sleep(Duration::from_millis(500)); // it asks git which repo it is, and then waits
+    assert_eq!(fetches(), 1);
+
+    let began = Instant::now();
+    assert_eq!(run(&d, &["cancel", &second]).0, 0);
+    job(&d, &second, "cancelled");
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    job(&d, &first, "working");
+    fs::remove_file(d.join("hang")).unwrap();
+    let j = job(&d, &first, "done");
+    assert_eq!(j["results"].as_array().unwrap().len(), 1);
+    assert_eq!(fetches(), 1);
+}
+
+#[test]
+fn a_job_that_waits_to_fetch_again_can_be_stopped() {
+    let d = folder("locked-stop");
+    make_remote(&d);
+    in_shop(
+        &d,
+        "git commit -q --allow-empty -m two; git -C ../remote fetch -q ../shop main:main; touch .git/refs/remotes/origin/main.lock",
+    );
+    let id = start(&d, &["true"], &["x"]);
+    let _service = serve(&d);
+    until("the fourth try fails, and it waits for 4 s", || {
+        let log = d.join(format!("home/logs/{id}/001-s0.log"));
+        let text = fs::read_to_string(log).ok()?;
+        (text.matches("cannot lock ref").count() == 4).then_some(())
+    });
+    let began = Instant::now();
+    assert_eq!(run(&d, &["stop"]).0, 0);
+    until("its run is over", || {
+        let j = job(&d, &id, "stopped");
+        (j["results"][0]["outcome"] == "stopped").then_some(())
+    });
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+#[test]
 fn a_fetch_that_is_locked_out_is_tried_again() {
     let d = folder("locked");
     make_remote(&d);
