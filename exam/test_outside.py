@@ -494,6 +494,29 @@ class Test(unittest.TestCase):
         tab = self.run_("try", id)
         self.until(lambda s: "good" in (self.d / "terms" / tab / "screen").read_text())
 
+    def test_the_user_works_in_the_tab_of_the_log(self):
+        id = self.begin(ONLY, TEST, {**ASK, "try": "sleep 60"}, answers=[GOOD])
+        card = self.card(id)["id"]
+        opened = [self.run_("log", id), self.run_("try", id)]
+        self.run_("stop")
+        self.until(lambda s: s["stopped"])  # so the engine knows of both tabs, as it was told before
+        self.assertEqual(set(opened) - set(self.tabs()), set())
+        for args in (("answer", id, card, "yes"), ("cancel", id), ("stop",), ("continue",)):
+            self.assertIn("Only the user", self.run_(*args, code=1, HC_TERMINAL_ID=self.calls()[0]["term"]))
+        for tab in opened:
+            self.run_("continue", HC_TERMINAL_ID=tab)
+            self.until(lambda s: not s["stopped"])
+            self.run_("stop", HC_TERMINAL_ID=tab)
+            self.until(lambda s: s["stopped"])
+        self.run_("continue")
+        self.run_("answer", id, card, "yes", HC_TERMINAL_ID=opened[0])
+        self.job(id, "done")
+        self.until(lambda s: not self.tabs())
+        log = self.run_("log", id)
+        self.run_("stop")
+        self.until(lambda s: s["stopped"])
+        self.assertEqual(self.tabs(), [log], "it is there to be read")
+
     # -- the copy of the project
 
     SEE = {"id": "see", "title": "See", "kind": "check", "needs": ["input"], "gives": "seen", "run": "cat .env app/one/.env deps && git status --short", "else": "end"}

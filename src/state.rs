@@ -1,7 +1,7 @@
 //! What others see of the jobs: `state.json`, and the commands that only read.
 
 use crate::command::{last_line, read_ends};
-use crate::job::{Job, Status, now};
+use crate::job::{self, Job, Status, now};
 use crate::json::{self, list, text};
 use crate::service::{Control, Running, Settings};
 use crate::{draw, folders, pipeline, tab};
@@ -14,9 +14,7 @@ const DAY: f64 = 86_400.0;
 pub fn jobs() -> BTreeMap<String, Job> {
     let mut out = BTreeMap::new();
     for file in folders::files(&folders::home().join("jobs")) {
-        let job = json::read(&file)
-            .and_then(|j| serde_json::from_value::<Job>(j).map_err(|e| e.to_string()));
-        match job {
+        match json::read(&file).and_then(job::from_file) {
             Ok(job) => _ = out.insert(job.id.clone(), job),
             Err(e) => eprintln!("{}: {e}", file.display()),
         }
