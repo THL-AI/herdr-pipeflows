@@ -2,7 +2,7 @@
 //! What the job is about and what was done is written by its agents. What happened on the way and what each answer does
 //! is taken from the job and its pipeline, so nobody can get it wrong.
 
-use crate::job::{Job, clip};
+use crate::job::{Job, clip, one_line};
 use crate::json::{has, text};
 use crate::pipeline::{END, ways};
 use serde_json::Value;
@@ -132,6 +132,17 @@ fn does(jobs: &Jobs, job: &Job, choice: &str) -> String {
             format!("“{title_of_it}” is tried again, with what you write, if you write anything")
         }
         "again" => format!("“{title_of_it}” is tried again"),
+        "change" => {
+            let name = job.typed_input().unwrap_or_default();
+            let value = job.results.get(name).map_or("", String::as_str);
+            let mut short = one_line(value, 200);
+            if value.trim().chars().count() > 200 {
+                short += " …";
+            }
+            format!(
+                "“{title_of_it}” is tried again with what you write as “{name}”, and all later steps get that too. Now it is: {short}"
+            )
+        }
         "reply" => format!("“{title_of_it}” goes on with your answer"),
         "go" => {
             format!(

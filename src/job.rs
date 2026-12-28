@@ -179,7 +179,7 @@ pub struct Tab {
     pub pid: i64,
     /// The conversation of claude; "" for any other agent.
     pub session: String,
-    /// The ticket of the last work that it got; 0 before the first.
+    /// The ticket of the last work that it got; 0 before the first, and when an input has changed since.
     pub told: u64,
 }
 
@@ -544,6 +544,27 @@ impl Job {
     /// Whether an agent does its step, and not a command.
     pub fn is_by_agent(&self) -> bool {
         pipeline::is_by_agent(&self.steps[self.at])
+    }
+
+    /// The only input that the command of its step needs, when the user has typed it at the start. A card can let them correct it.
+    pub fn typed_input(&self) -> Option<&str> {
+        let step = &self.steps[self.at];
+        if !has(step, "run") || self.by != By::User || self.parent.is_some() {
+            return None;
+        }
+        // No step may give what has the name of an input.
+        let is_given = |name: &&str| self.steps.iter().any(|s| text(s, "gives") == *name);
+        let mut inputs = texts(step, "needs").into_iter().filter(|n| !is_given(n));
+        let input = inputs.next()?;
+        inputs.next().is_none().then_some(input)
+    }
+
+    /// Gives an input another value. No agent has had its work with that, so each gets the whole of it when it is its turn again.
+    pub fn change_input(&mut self, name: &str, value: &str) {
+        self.results.insert(name.into(), value.into());
+        for tab in self.tabs.values_mut() {
+            tab.told = 0;
+        }
     }
 
     /// Whether this step has failed and the job went on, or ended, all the same.

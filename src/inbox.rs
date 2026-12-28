@@ -48,6 +48,9 @@ pub fn answer(id: &str, card: &str, choice: &str, note: &str) -> Result<String, 
     if !list(&open, "options").iter().any(|o| o["choice"] == choice) {
         return Err("Not an answer to this card.".into());
     }
+    if choice == "change" && note.trim().is_empty() {
+        return Err("Write the new text of the input. The card stays open.".into());
+    }
     send(&json!({"cmd": "answer", "job": id, "card": open["id"], "choice": choice, "note": note}))?;
     Ok(String::new())
 }

@@ -160,7 +160,7 @@ impl Agent {
         }
         // Without its tab only claude can go on in its old conversation.
         let resumes = is_claude && !is_fresh && is_kept(&old.session);
-        let message = self.message(resumes)?;
+        let message = self.message(resumes && old.told > 0)?;
         let tmp = folders::tmp(&self.job.root).display().to_string();
         let mut argv = vec!["env".into(), format!("CLAUDE_CODE_TMPDIR={tmp}")];
         let variables = self.task.variables().into_iter();
