@@ -156,3 +156,7 @@ A hook is a name with parameters, inside one project. Every pipeline listens to 
 | `with` | | object, name → text | Its parameters. A pipeline with `input` starts without them too |
 
 Whether a timer is on is not in the file: each computer keeps that for itself, and a new or changed entry is off. A time that was missed is made up once, but never outside of `between`: then it waits until those hours begin.
+
+A timer starts no second job of a `single` pipeline while one is enough. When a timer is due, and a job that a timer started from the same file with the same inputs still waits in line and has not begun, no other one is made. The time counts as pulled: it is not made up later, and the next one comes as usual. Each pipeline that listens is decided for itself, and other inputs make another job. Only timers skip: `start`, `pipeflows hook` and `on` always make a job.
+
+Such a waiting job runs with the file as it is now, not as it was when the job was made: when the timer is due again, and when the job begins, it is replaced by a new one that keeps its place in the line. A file that is not valid then changes nothing.

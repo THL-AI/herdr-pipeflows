@@ -938,6 +938,66 @@ class Test(unittest.TestCase):
         time.sleep(4)
         self.assertEqual(sorted(j["pipeline"] for j in self.state()["jobs"]), ["fails", "found", "look"])
 
+    def due(self, *ids):
+        """Lets these timers with `every` be due once more, and waits until they have pulled."""
+        last = lambda s: {t["id"]: t["last"] for t in s["timetable"] if t["id"] in ids}
+        before = last(self.state())
+        for on in (False, True):
+            for id in ids:
+                self.run_("timer", id, "on" if on else "off")
+            self.until(lambda s: all(t["on"] == on for t in s["timetable"] if t["id"] in ids))
+        return self.until(lambda s: s if all(t != before[id] for id, t in last(s).items()) else None)
+
+    def look(self, word):
+        """A pipeline that writes down how it ran, and then holds its place."""
+        step = {**HOOK, "title": word, "run": f'echo "{word} $IN_N" >> "$FAKE/log"; {self.HOLD}'}
+        return self.file("look", step, single=True, hook="tick", **self.N)
+
+    @staticmethod
+    def in_line(s):
+        """The jobs of it that have not begun, the oldest first: what each is called, and its step."""
+        return [(j["title"], *j["steps"]) for j in reversed(s["jobs"]) if j["pipeline"] == "look" and j["status"] == "queued"]
+
+    def hold_up(self):
+        """One job of it holds its place, and two timers have pulled. Returns their ids."""
+        self.settings(maxParallel=3)
+        f = self.look("Old")
+        self.serve()
+        self.job(self.run_("start", "--file", f, "first"), "working")
+        ids = []
+        for every, n in (("2h", "a"), ("3h", "b")):
+            self.timer(every=every, hook="tick", **{"with": {"n": n, "more": every}})
+            ids.append(self.until(lambda s: next((t["id"] for t in s["timetable"] if t["every"] == every and t["last"]), None)))
+        self.assertEqual(self.in_line(self.state()), [("a", "Old"), ("b", "Old")], "two timers with different inputs, two jobs")
+        return f, *ids
+
+    def test_one_job_of_a_timer_in_line_is_enough(self):
+        self.file("other", {**HOOK, "run": 'echo x >> "$FAKE/other"; false', "else": "end"}, hook="tick", **self.N)
+        f, a, b = self.hold_up()
+        told = lambda s: [e["text"] for e in s["feed"] if "look" in e["text"] or "nothing" in e["text"]]
+        before = told(self.state())
+        for _ in range(3):
+            s = self.due(a, b)
+            self.assertEqual(self.in_line(s), [("a", "Old"), ("b", "Old")])
+        self.assertTrue(all(t["next"] > t["last"] + 7000 for t in s["timetable"]), "a skipped time counts as pulled")
+        self.assertEqual(told(s), before)
+        self.until(lambda s: (self.d / "other").read_text().count("x") == 8)  # another one that listens is not in line
+        self.run_("hook", "look", "--set", "n=a")
+        self.run_("start", "--file", f, "a")
+        self.until(lambda s: [n for n, _ in self.in_line(s)] == ["a", "b", "a", "a"])  # only timers skip
+
+    def test_a_job_of_a_timer_in_line_runs_as_its_file_is_now(self):
+        f, a, b = self.hold_up()
+        self.run_("start", "--file", f, "user")
+        self.until(lambda s: len(self.in_line(s)) == 3)
+        f.write_text(json.dumps({"name": "look", "hook": "tick"}))
+        self.assertEqual(self.in_line(self.due(a, b)), [("a", "Old"), ("b", "Old"), ("user", "Old")], "it is not valid now")
+        self.look("New")
+        self.assertEqual(self.in_line(self.due(a)), [("a", "New"), ("b", "Old"), ("user", "Old")])
+        self.look("Newer")  # no timer is due after this
+        (self.d / "go").touch()
+        self.until(lambda s: (self.d / "log").read_text().splitlines() == ["Old first", "Newer a", "Newer b", "Old user"])
+
     def test_the_list_of_the_timers(self):
         import datetime as dt
         file = self.repo / ".pipeflows/timers.json"
