@@ -630,6 +630,14 @@ class Test(unittest.TestCase):
         self.assertLessEqual(away, 60)
         self.job(id, "queued")
 
+    def test_continue_ends_the_wait_for_the_limit(self):
+        id = self.begin(ONLY, answers=[{"limit": 1}, {}])
+        self.until(lambda s: s["until"])
+        self.job(id, "queued")
+        self.run_("continue")
+        self.job(id, "done")
+        self.assertEqual((self.state()["until"], len(self.calls())), (0, 2))
+
     def test_who_does_a_step(self):
         """The agent of the pipeline, that of a step, another program, and the MCP servers."""
         other = str(self.d / "other-agent")

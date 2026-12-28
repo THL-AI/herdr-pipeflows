@@ -50,7 +50,7 @@ What is printed is for people and may change, except where this table says what 
 | `hook NAME [--repo FOLDER] [--set NAME=TEXT]... [--title T]` | Pulls a hook in the project of the folder, by default the current one. Ends with 1 when pipelines listen to it but none of them can start, and says for each what it needs; the feed tells it too. When nothing listens, that is no failure | |
 | `answer JOB CARD CHOICE [NOTE]` | Answers a card | |
 | `cancel JOB` | Ends a job, with all that it calls | |
-| `stop`, `continue` | Halts all work on this computer, and lets it go on | |
+| `stop`, `continue` | Halts all work on this computer, and lets it go on. `continue` also ends the wait for the subscription limit | |
 | `parallel N` | How many jobs work at once, 1 to 9 | |
 | `try JOB` | Runs the `try` of the step that waits, in a tab | the address of the tab in Herdr |
 | `log JOB` | Shows what the last command prints, in a tab | the address of the tab in Herdr |
@@ -84,7 +84,7 @@ In the text, a line `--- for the user ---` begins what the user reads on a card,
 | `interface` | 1 |
 | `time` | When it was written |
 | `stopped` | true after `stop` |
-| `until` | The subscription limit is reached: nothing starts before this time |
+| `until` | The subscription limit is reached: nothing starts before this time, or before `continue`, which sets it to 0 |
 | `maxParallel` | How many jobs work at once |
 | `jobs` | List of jobs, the newest first: all that are not over, and those that ended in the last day |
 | `cards` | List of cards, the oldest first: all that waits for the user |
