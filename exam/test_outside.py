@@ -488,6 +488,16 @@ class Test(unittest.TestCase):
         self.hand_in(1, "late")
         self.job(id, "done")
 
+    def test_an_agent_that_the_user_talks_with_is_not_reminded(self):
+        id = self.begin(ONLY, answers=[{"forget": 1, "sleep": 1}, {"forget": 1}, {}])
+        self.until(lambda s: self.calls())
+        subprocess.run([self.d / "hc", "send", self.calls()[0]["term"], "Which color do you mean?"], env=self.env, check=True)
+        self.assertEqual(self.card(id)["kind"], "tab")
+        time.sleep(1)  # a reminder would come by now
+        self.assertEqual([c["prompt"] for c in self.calls()[1:]], ["Which color do you mean?"], "its work and what the user wrote, no reminder")
+        self.hand_in(0, "blue")
+        self.job(id, "done")
+
     def test_an_agent_that_needs_the_user_in_its_tab(self):
         id = self.begin(ONLY, answers=[{"blocked": "trust this folder", "sleep": 3}])
         c = self.card(id)
