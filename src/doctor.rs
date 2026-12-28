@@ -120,8 +120,8 @@ impl Doctor {
     fn start(&mut self, state: &str) -> Result<String, String> {
         let argv = ["env", "bash", "-c", AGENT, "doctor", state, &claude()].map(String::from);
         let home = std::env::home_dir().unwrap_or_default();
-        self.address = herdr::start(&self.name, &self.name, &self.tab(), &home, &argv)?;
-        self.pid = herdr::pid(&self.address, &argv)?;
+        self.address = herdr::start(&self.name, &self.name, &self.tab(), &home, &argv, &ENDING)?;
+        self.pid = herdr::pid(&self.address, &argv, &ENDING)?;
         if self.pid == 0 {
             return Err("the program ended at once, or Herdr shows another one".into());
         }
@@ -133,7 +133,7 @@ impl Doctor {
     }
 
     fn look(&self) -> Result<Look, Trouble> {
-        herdr::look(&self.address, self.pid)
+        herdr::look(&self.address, self.pid, &ENDING)
     }
 
     /// Waits until Herdr has heard that the program is in this state.
@@ -159,7 +159,7 @@ impl Doctor {
     /// Herdr gives a tab the PATH of the login shell, not ours, so only a program in a tab can say it.
     fn finds_claude(&mut self) -> Result<String, String> {
         let is_there = until("its screen cannot be read", || {
-            let screen = herdr::read(&self.address, 10)?;
+            let screen = herdr::read(&self.address, 10, &ENDING)?;
             let is_there = screen.contains("claude: found");
             Ok((is_there || screen.contains("claude: missing")).then_some(is_there))
         })?;
@@ -176,13 +176,13 @@ impl Doctor {
         if !app.exists() {
             return say(&format!("-      {title}: not tried, no {}", app.display()));
         }
-        if let Err(why) = herdr::call(&app, &["ls"], 10) {
+        if let Err(why) = herdr::call(&app, &["ls"], 10, &ENDING) {
             let why = String::from(why);
             return say(&format!("-      {title}: not tried, {}", why.trim()));
         }
         self.check(title, |d| {
             until("the window does not show the tab", || {
-                let all = herdr::call(&app, &["ls"], 10)?;
+                let all = herdr::call(&app, &["ls"], 10, &ENDING)?;
                 Ok(all.contains(&d.name).then_some(()))
             })?;
             herdr::rename("space", &d.name, "Doctor")?;
@@ -193,9 +193,9 @@ impl Doctor {
 
     fn talk(&mut self) -> Result<String, String> {
         let before = self.says("idle")?.turn;
-        herdr::write(&self.address, "one two")?;
+        herdr::write(&self.address, "one two", &ENDING)?;
         until("the message did not arrive", || {
-            let screen = herdr::read(&self.address, 10)?;
+            let screen = herdr::read(&self.address, 10, &ENDING)?;
             Ok(screen.contains("I got: one two").then_some(()))
         })?;
         until("Herdr did not count that it stopped working", || {
@@ -206,7 +206,7 @@ impl Doctor {
     }
 
     fn stop(&mut self) -> Result<String, String> {
-        herdr::write(&self.address, "work")?;
+        herdr::write(&self.address, "work", &ENDING)?;
         self.says("working")?;
         herdr::interrupt(&self.address)?;
         self.says("idle").map(|_| String::new())
@@ -264,7 +264,7 @@ fn claude() -> String {
 }
 
 fn version(program: &Path) -> Result<String, String> {
-    let said = herdr::call(program, &["--version"], 20)?;
+    let said = herdr::call(program, &["--version"], 20, &ENDING)?;
     Ok(said.lines().next().unwrap_or("").into())
 }
 
