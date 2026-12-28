@@ -7,7 +7,7 @@ use self::way::option;
 use crate::agent::{Agent, Need, News};
 use crate::awake::Awake;
 use crate::beside::Beside;
-use crate::command::{self, Answer, Task};
+use crate::command::{self, Answer, NEVER, Task};
 use crate::ending::{ENDING, end_by_signals};
 use crate::herdr::{self, Trouble};
 use crate::inbox::{self, Parts};
@@ -822,7 +822,7 @@ impl Service {
             let address = tab.address.clone();
             let sender = self.sender.clone();
             std::thread::spawn(move || {
-                if let Ok(screen) = herdr::read(&address, 5)
+                if let Ok(screen) = herdr::read(&address, 5, &NEVER)
                     && let Ok(mut file) = File::options().append(true).create(true).open(&log)
                 {
                     let _ = file.write_all(screen.as_bytes());
