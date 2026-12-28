@@ -22,6 +22,10 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools && echo "TARGET_CC=musl-gcc" >> "$GITHUB_ENV" # for SQLite, which is C
+      - if: matrix.name == 'Darwin-arm64' # the only check on a Mac: check.yml runs on Linux
+        run: rustup component add clippy rustfmt && ./check
+        env:
+          SLOW: 1
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: ./pack.sh target/${{ matrix.target }}/release/pipeflows pipeflows-${{ matrix.name }}.tar.gz
       - uses: actions/upload-artifact@v7
