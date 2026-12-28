@@ -892,6 +892,20 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual((len(self.calls()), "FROM BELOW" in self.calls()[1]["prompt"], len({c["cwd"] for c in self.calls()})), (2, True, 1))
 
+    def test_a_called_pipeline_is_as_old_as_the_job_that_called_it(self):
+        self.settings(maxParallel=1)
+        self.file("sub", {**HOOK, "run": 'echo "sub $IN_N" >> "$FAKE/log"'}, **self.N)
+        f = self.file("p", {**HOOK, "id": "work", "title": "Work", "needs": ["input"], "run": f'echo "work $IN_INPUT" >> "$FAKE/log"; {self.HOLD}'}, self.CALL)
+        self.serve()
+        a = self.run_("start", "--file", f, "a")
+        self.job(a, "working")
+        b = self.run_("start", "--file", f, "b")
+        self.job(b, "queued")
+        (self.d / "go").touch()
+        for id in (a, b):
+            self.job(id, "done")
+        self.assertEqual((self.d / "log").read_text().splitlines(), ["work a", "sub a", "work b", "sub b"], "what was started first is finished first")
+
     def test_a_way_that_is_not_decided(self):
         route = {"id": "r", "title": "R", "kind": "route", "needs": ["input"], "to": {"1": "a", "2": "b"}, "run": "until [ -e \"$FAKE/go\" ]; do sleep 0.05; done; echo 2"}
         step = lambda id, **kw: {**HOOK, "id": id, "title": id.upper(), "needs": ["input"], "gives": id + "-out", **kw}
