@@ -74,7 +74,7 @@ fn herdr_first(d: &Path, lines: &str) {
     change_herdr(d, "\nlost = ", &format!("\n{lines}\nlost = "));
 }
 
-/// A service whose Herdr hangs in `read` or `kill` while there is a file `hang-read` or `hang-kill`. Then its process is in a file `hangs-read`.
+/// A service whose Herdr hangs in `read`, `kill` or `get` while there is a file `hang-read` and so on. Then its process is in a file `hangs-read`.
 fn serve_with_slow_herdr(d: &Path, answers: Value) -> Service {
     make_fakes(d, answers);
     herdr_first(
@@ -428,6 +428,29 @@ fn a_service_that_ends_while_herdr_hangs_with_the_first_message() {
     let prompt = calls[2]["prompt"].as_str().unwrap();
     assert!(prompt.starts_with("The user answered:\n\nyes"), "{prompt}");
     assert!(!was_interrupted(&d));
+}
+
+/// The first look at the agent comes only when it has done its work and has answered the user.
+#[test]
+fn an_agent_that_the_user_talked_with_before_the_first_look_is_not_reminded() {
+    let d = folder("herdr-get");
+    let _agents = Agents(&d);
+    fs::write(d.join("hang-get"), "").unwrap();
+    let _service = serve_with_slow_herdr(&d, json!([{"forget": 1}, {"forget": 1}, {}]));
+    let id = start_agent(&d, &["it"]);
+    is_told(&d, 1);
+    let mut send = Command::new(d.join("hc"));
+    send.args(["send", "t1", "Which color?"]).env("FAKE", &d);
+    assert!(send.status().unwrap().success());
+    until("both turns are over", || {
+        let status = fs::read_to_string(d.join("terms/t1/status")).ok()?;
+        let status: Value = serde_json::from_str(&status).ok()?;
+        (status["turn"] == 2).then_some(())
+    });
+    fs::remove_file(d.join("hang-get")).unwrap();
+    job(&d, &id, "waiting");
+    assert_eq!(state(&d)["cards"][0]["kind"], "tab");
+    assert_eq!(told(&d).len(), 2);
 }
 
 /// Herdr took so long to open it that the job was over meanwhile.
