@@ -305,7 +305,7 @@ class Test(unittest.TestCase):
         self.answers({"sleep": 2.5})
         self.serve()
         id = self.run_("start", "--file", f, "x")
-        self.until(lambda s: self.calls())
+        self.at_work()
         self.leave()
         self.serve()
         self.job(id, "done")
@@ -360,6 +360,10 @@ class Test(unittest.TestCase):
     def called(self, n):
         self.until(lambda s: len(self.calls()) >= n)
         return self.calls()
+
+    def at_work(self):
+        """Waits until an agent has its work and the engine knows its tab. An engine that ends before that may start the step again."""
+        self.until(lambda s: self.calls() and any(t for j in s["jobs"] for t in j["terms"]))
 
     def tabs(self):
         """The tabs with a live agent in them."""
@@ -886,7 +890,7 @@ class Test(unittest.TestCase):
     def test_a_restart_inside_a_called_pipeline(self):
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
         id = self.begin(self.CALL, self.LAST, answers=[{"sleep": 2, "text": "FROM BELOW"}, {}])
-        self.called(1)
+        self.at_work()
         self.leave()
         self.serve()
         self.job(id, "done")
