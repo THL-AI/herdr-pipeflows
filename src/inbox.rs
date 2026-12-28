@@ -5,7 +5,7 @@ use crate::command::{NEVER, as_text};
 use crate::herdr::{self, Trouble};
 use crate::job::{self, By, Job, now, one_line};
 use crate::json::{self, list, pairs, text};
-use crate::{folders, state, tab, timers};
+use crate::{folders, pipeline, state, tab, timers};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -72,7 +72,8 @@ pub fn hook(o: &Hook) -> Result<String, String> {
         &json!({"cmd": "hook", "hook": o.name, "repo": repo, "with": with, "title": o.title, "job": job}),
     )?;
     let (mut starting, mut others) = (vec![], vec![]);
-    for (name, made) in listeners {
+    for (file, made) in listeners {
+        let name = pipeline::name(&file);
         match made {
             Ok(_) => starting.push(name),
             Err(why) => others.push(format!("{name} did not start: {why}")),

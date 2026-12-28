@@ -520,7 +520,7 @@ impl Service {
 
     /// Lets the next job into each `single` pipeline that has none. The line is kept nowhere: it is all jobs that have not entered, the oldest work first.
     fn admit(&mut self) {
-        for mut job in self.by_age(Status::InLine) {
+        for job in self.by_age(Status::InLine) {
             // On the disk the last one may still have the place. After a crash both would have it.
             if job
                 .is_after(&self.jobs)
@@ -529,6 +529,9 @@ impl Service {
             {
                 continue;
             }
+            // Its file may have been corrected since its timer last pulled.
+            let inputs = job.results.clone();
+            let mut job = job.renewed(&inputs);
             job.entered = Some(now());
             job.arrive();
             self.tell_start(&job);
