@@ -690,6 +690,15 @@ class Test(unittest.TestCase):
         tab = self.run_("try", id)
         self.until(lambda s: "good" in (self.d / "terms" / tab / "screen").read_text())
 
+    def test_long_words_for_the_user_are_whole_on_the_card(self):
+        words = "\n".join(f"- point {n} to decide by" for n in range(60))
+        id = self.begin(ONLY, ASK, answers=[{"outcome": "ask", "summary": "Which one?", "text": words}, {"brief": words}])
+        asked = self.pick(id, "reply", "the first", kind="question")
+        self.assertTrue(words in asked["brief"], "a part of the question is missing")  # assertIn would print it all
+        c = self.card(id)
+        self.assertEqual(c["kind"], "ok")
+        self.assertTrue(words in c["brief"], "a part of what the agent wrote for the user is missing")
+
     def test_the_user_works_in_the_tab_of_the_log(self):
         id = self.begin(ONLY, TEST, {**ASK, "try": "sleep 90"}, answers=[GOOD])
         card = self.card(id)["id"]
