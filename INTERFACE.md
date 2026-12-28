@@ -147,7 +147,9 @@ A job that waits has one card. Answer it with `answer JOB CARD CHOICE`, where `C
 | `terminal` | Address of the tab in Herdr that belongs to it, or null |
 | `work` | Path of the copy of the project, or `""` |
 
-`tab` and `late` go away by themselves when the agent goes on. The choices are `yes`, `no`, `reply`, `again`, `go` (let it go on), `on` (go on without it) and `cancel`; a card offers only those that fit.
+`tab` and `late` go away by themselves when the agent goes on. The choices are `yes`, `no`, `reply`, `again`, `change` (below), `go` (let it go on), `on` (go on without it) and `cancel`; a card offers only those that fit.
+
+`change` corrects an input: its text takes the place of the one that the user typed at the start, the step runs again with it, and all later steps get it too. An empty text is refused, and the card stays. Only the card of a failed command (a `check`, or a `route` with `run`) offers it, when the step needs exactly one input of the pipeline and the user started the job, not a caller, a hook or a timer. The `label` names the input, and the `brief` shows its present value, shortened if it is long. The `again` of a failed command takes no `note`.
 
 ### The feed
 
