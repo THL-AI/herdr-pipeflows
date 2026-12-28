@@ -69,7 +69,7 @@ struct Watch {
     /// What still has to be typed into the tab.
     text: String,
     last: Option<Look>,
-    /// Its turns before it got its work.
+    /// Its turns before it got its work. Not known: those at the first look.
     turn: Option<u64>,
     is_reminded: bool,
 }
@@ -128,13 +128,14 @@ impl Agent {
 
     fn work(&mut self) -> Result<Answer, Broken> {
         // After a restart of the service the agent may be at work already.
-        let text = if self.job.has_its_work(&self.tab) {
-            String::new()
-        } else {
-            self.task.prepare()?;
-            self.enter()?
-        };
-        self.watch(text)
+        if self.job.has_its_work(&self.tab) {
+            return self.watch(String::new(), None);
+        }
+        self.task.prepare()?;
+        let text = self.enter()?;
+        // Without a text it is new and got its work as it started, so it had no turn before. Our first look may come after its first turn.
+        let turn = text.is_empty().then_some(0);
+        self.watch(text, turn)
     }
 
     /// Finds the tab of the agent, or opens one. Returns what has to be typed there.
@@ -272,13 +273,13 @@ impl Agent {
         }
     }
 
-    fn watch(&mut self, text: String) -> Result<Answer, Broken> {
+    fn watch(&mut self, text: String, turn: Option<u64>) -> Result<Answer, Broken> {
         self.changed = Instant::now();
         let mut watch = Watch {
             began: Instant::now(),
             text,
             last: None,
-            turn: None,
+            turn,
             is_reminded: false,
         };
         loop {
