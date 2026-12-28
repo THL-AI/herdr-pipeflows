@@ -1,7 +1,7 @@
 //! What the commands leave for the service. A command looks whether it makes sense and puts a file into the inbox,
 //! so nothing is lost while the service is down.
 
-use crate::command::as_text;
+use crate::command::{NEVER, as_text};
 use crate::herdr::{self, Trouble};
 use crate::job::{self, By, Job, now, one_line};
 use crate::json::{self, list, pairs, text};
@@ -184,7 +184,7 @@ fn open_tab(
     argv: &[String],
 ) -> Result<String, String> {
     let names = tab::names(job, which);
-    let start = || herdr::start(&names.name, &names.space, &names.id, folder, argv);
+    let start = || herdr::start(&names.name, &names.space, &names.id, folder, argv, &NEVER);
     let address = herdr::again(start).map_err(|why| match why {
         Trouble::Away(_) => "Herdr does not answer. Try again in a moment.".into(),
         why => String::from(why),

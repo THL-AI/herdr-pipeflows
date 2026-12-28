@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -75,6 +75,52 @@ fn alone() -> MutexGuard<'static, ()> {
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
     let _alone = alone();
     command.spawn()
+}
+
+/// For a call that nothing ends before its time.
+pub static NEVER: AtomicBool = AtomicBool::new(false);
+
+/// Runs a program that answers a question, for so many seconds at most, or until `stop` is set, and returns what it printed.
+/// `what` is what an error calls it. `Broken::Late`: it gave no answer. What was asked of it may be done all the same then.
+pub fn ask(
+    command: &mut Command,
+    what: &str,
+    seconds: f64,
+    stop: &AtomicBool,
+) -> Result<Output, Broken> {
+    let error = |e: io::Error| Broken::Error(format!("{what}: {e}"));
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let child = spawn(command).map_err(error)?;
+    let group = child.id() as libc::pid_t;
+    let (sender, over) = mpsc::channel();
+    std::thread::spawn(move || sender.send(child.wait_with_output()));
+    let began = Instant::now();
+    loop {
+        if let Ok(done) = over.recv_timeout(LOOK) {
+            return done.map_err(error);
+        }
+        let is_stopped = stop.load(Ordering::SeqCst);
+        if !is_stopped && began.elapsed().as_secs_f64() <= seconds {
+            continue;
+        }
+        // First gently, so that git takes its locks away. A hook that it runs is in its group.
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            // SAFETY: it only sends a signal, to the group of a child that is not over.
+            unsafe { libc::killpg(group, signal) };
+            if over.recv_timeout(GRACE).is_ok() {
+                break;
+            }
+        }
+        return Err(if is_stopped {
+            Broken::Stopped
+        } else {
+            Broken::Late(format!("{what}: no answer in {seconds} s"))
+        });
+    }
 }
 
 /// Before the PATH that the login shell prints, as it may print other things too.
