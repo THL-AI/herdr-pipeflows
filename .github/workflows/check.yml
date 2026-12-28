@@ -7,12 +7,8 @@ permissions:
   contents: read
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS only on main: its minutes count more in a private repo. On Intel, as GitHub often has no free ARM Mac.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-15-intel"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    # Linux only, as GitHub often has no free Mac. release.yml runs ./check on one.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
