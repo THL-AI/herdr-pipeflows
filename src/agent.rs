@@ -408,7 +408,9 @@ impl Agent {
         if self.is_talk {
             return;
         }
-        if self.need.as_ref().map(|n| n.kind) != need.as_ref().map(|n| n.kind) {
+        // Each question in the tab gets a card of its own. The words of a late one may be an error of Herdr, another one at each look.
+        let what = |need: &Need| (need.kind, (need.kind == "tab").then(|| need.ask.clone()));
+        if self.need.as_ref().map(what) != need.as_ref().map(what) {
             self.need = need.clone();
             (self.tell)(News::Need(need));
         }
