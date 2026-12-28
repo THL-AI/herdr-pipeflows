@@ -805,6 +805,13 @@ class Test(unittest.TestCase):
         prompt = self.calls()[0]["prompt"]
         self.assertEqual(("SECOND" in prompt, "FIRST" in prompt), (True, False), "without `gives` it is the result of the last step")
 
+    def test_a_card_shows_what_a_called_pipeline_wrote_for_the_user(self):
+        self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
+        id = self.begin(self.CALL, {**ASK, "needs": ["subbed"]}, answers=[{"about": "The LED should be on.", "brief": "- look at the lamp"}])
+        brief = self.card(id)["brief"]
+        for words in ("The LED should be on.", "- look at the lamp"):
+            self.assertIn(words, brief)
+
     def test_agents_of_a_called_pipeline_get_the_tmpdir_of_the_job(self):
         make = lambda name: {"sh": f"mktemp -d \"$TMPDIR/x.XXXXXX\" > \"$FAKE/{name}\""}  # on a Mac `mktemp -d` alone does not look at TMPDIR
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
