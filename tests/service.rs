@@ -56,9 +56,14 @@ fn serve_command(d: &Path, more: &[(&str, &Path)]) -> Command {
     command
 }
 
-fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+fn until<T>(what: &str, look: impl FnMut() -> Option<T>) -> T {
+    until_within(20, what, look)
+}
+
+/// The same, for what may take longer than the usual.
+fn until_within<T>(seconds: u64, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(20) {
+    while began.elapsed() < Duration::from_secs(seconds) {
         if let Some(found) = look() {
             return found;
         }
@@ -2711,12 +2716,17 @@ fn a_big_tmpdir_holds_up_nothing() {
     let _service = serve(&d);
     let many = "cd \"$TMPDIR\"; seq 100000 | xargs touch";
     let id = start(&d, &[many], &["x"]);
-    until("it is cleared up", || {
+    // How long so many files take is up to the disk, and to who else uses it. Only the service must be quick meanwhile.
+    let patient = 180;
+    until_within(patient, "it is cleared up", || {
         (job(&d, &id, "working")["note"] == "clears up its copy of the project").then_some(())
     });
     let tmp = d.join("home/tmp").join(&id);
     assert!(tmp.exists(), "the state says it before all is deleted");
     is_awake(&d);
+    until_within(patient, "its temporary files are deleted", || {
+        (!tmp.exists()).then_some(())
+    });
     job(&d, &id, "done");
     assert!(!tmp.exists());
 }
