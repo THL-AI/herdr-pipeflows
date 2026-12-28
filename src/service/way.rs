@@ -61,7 +61,7 @@ impl Service {
                         step: id_of_step.into(),
                         outcome,
                         summary: format!("{}: {end}", child.pipeline),
-                        start: child.start(),
+                        start: child.start().unwrap_or(child.since),
                         end: child.since,
                         waited: child.waited(&self.jobs),
                         session: String::new(),
@@ -433,7 +433,8 @@ impl Service {
     /// The job is over, done or cancelled.
     fn finish(&mut self, job: &mut Job, status: Status) {
         // One that was still in line has not begun, so nothing of it ends.
-        let has_begun = job.status != Status::InLine;
+        let has_begun = job.start().is_some();
+        job.never_began = !has_begun;
         let is_last = |e: &Value| has(e, "run") && (e["when"] == "done" || e["when"] == "ended");
         job.is_leaving = has_begun && job.on.iter().any(is_last);
         job.status = status;

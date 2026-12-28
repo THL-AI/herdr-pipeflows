@@ -135,9 +135,13 @@ pub struct Job {
     pub cards: u64,
     pub card: Option<Value>,
     pub created: f64,
-    /// When it got the only place of its `single` pipeline. None: it is still in line, or there is no such place.
+    /// When it left the line of its `single` pipeline and got the only place. None: it is still in line, or never was there.
+    /// One that was cancelled in line has none either, see `never_began`.
     #[serde(default)]
     pub entered: Option<f64>,
+    /// It was cancelled while it was still in line.
+    #[serde(default)]
+    pub never_began: bool,
     /// It is over, but not all of its last commands have run. Until then it keeps its place.
     #[serde(default)]
     pub is_leaving: bool,
@@ -433,6 +437,7 @@ fn new(
         card: None,
         created: now(),
         entered: None,
+        never_began: false,
         is_leaving: false,
         is_clearing: false,
         since: 0.0,
@@ -486,6 +491,8 @@ impl Job {
             id: self.id,
             created: self.created,
             since: self.since,
+            // Its pipeline may not be `single` now. Then it begins here, and not when it was created.
+            entered: (new.status != Status::InLine).then(now),
             ..new
         }
     }
@@ -507,9 +514,16 @@ impl Job {
         jobs.get(by).filter(|j| j.is_clearing)
     }
 
-    /// When its work began, without the time in line.
-    pub fn start(&self) -> f64 {
-        self.entered.unwrap_or(self.created)
+    /// When its work began, without the time in line. None: it is still there, or was cancelled there.
+    pub fn start(&self) -> Option<f64> {
+        let has_begun = self.status != Status::InLine && !self.never_began;
+        has_begun.then(|| self.entered.unwrap_or(self.created))
+    }
+
+    /// How long it took from its start to its end, or until now.
+    pub fn seconds(&self) -> f64 {
+        let end = if self.is_over() { self.since } else { now() };
+        self.start().map_or(0.0, |start| end - start)
     }
 
     /// It has come to its step, which has to begin now.

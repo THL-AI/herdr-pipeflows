@@ -711,6 +711,16 @@ class Test(unittest.TestCase):
         self.assertEqual(c["kind"], "ok")
         self.assertTrue(words in c["brief"], "a part of what the agent wrote for the user is missing")
 
+    def test_a_question_and_a_failure_are_whole_on_the_card(self):
+        ask = "Should the lamp in the hall stay on at night, or go off as soon as nobody has moved for ten minutes?"
+        lines = "\n".join(f"line {i} of the log" for i in range(40))
+        fails = {**HOOK, "needs": ["input"], "run": 'for i in $(seq 0 39); do echo "line $i of the log"; done; false'}
+        id = self.begin(ONLY, fails, answers=[{"outcome": "ask", "summary": ask}, {}])
+        self.assertEqual(self.pick(id, "reply", "off", kind="question")["ask"], ask)
+        c = self.card(id)
+        self.assertEqual(c["kind"], "stuck")
+        self.assertTrue(lines in c["brief"], "a part of what went wrong is missing")  # assertIn would print it all
+
     def test_the_user_works_in_the_tab_of_the_log(self):
         id = self.begin(ONLY, TEST, {**ASK, "try": "sleep 90"}, answers=[GOOD])
         card = self.card(id)["id"]
