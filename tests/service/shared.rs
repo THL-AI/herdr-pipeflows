@@ -53,9 +53,14 @@ pub fn serve_command(d: &Path, more: &[(&str, &Path)]) -> Command {
     command
 }
 
-pub fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+pub fn until<T>(what: &str, look: impl FnMut() -> Option<T>) -> T {
+    until_within(20, what, look)
+}
+
+/// The same for what takes a busy computer longer.
+pub fn until_within<T>(seconds: u64, what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(20) {
+    while began.elapsed() < Duration::from_secs(seconds) {
         if let Some(found) = look() {
             return found;
         }

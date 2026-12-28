@@ -380,13 +380,16 @@ fn a_big_tmpdir_holds_up_nothing() {
     let _service = serve(&d);
     let many = "cd \"$TMPDIR\"; seq 100000 | xargs touch";
     let id = start(&d, &[many], &["x"]);
-    until("it is cleared up", || {
+    // How long it takes to make and to delete so many is not what this is about.
+    until_within(120, "it is cleared up", || {
         (job(&d, &id, "working")["note"] == "clears up its copy of the project").then_some(())
     });
     let tmp = d.join("home/tmp").join(&id);
     assert!(tmp.exists(), "the state says it before all is deleted");
     is_awake(&d);
-    job(&d, &id, "done");
+    until_within(120, "it is done", || {
+        (try_state(&d)?["jobs"][0]["status"] == "done").then_some(())
+    });
     assert!(!tmp.exists());
 }
 
