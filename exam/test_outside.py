@@ -393,6 +393,12 @@ class Test(unittest.TestCase):
             self.assertEqual(labels, [f"herdr.space={j['space']}", f"herdr.tab={j['space']}-{step}"])
         self.assertTrue(Path(self.calls()[2]["cwd"]).exists(), "a commit that is on no branch is kept")
 
+    def test_what_is_added_to_a_yes_reaches_the_next_step(self):
+        id = self.begin({**ASK, "needs": ["input"]}, agent("paint", ["yes"]), answers=[{}])
+        self.pick(id, "yes", "but paint it blue")
+        self.job(id, "done")
+        self.assertIn("but paint it blue", self.calls()[0]["prompt"])
+
     def test_after_the_last_round_the_user_decides(self):
         id = self.begin(ONLY, TEST, answers=[{}, {}, GOOD])
         c = self.pick(id, "again", "write good", kind="stuck")
