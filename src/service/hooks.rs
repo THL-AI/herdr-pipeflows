@@ -1,10 +1,10 @@
 //! Hooks, the timers that pull them, and what a pipeline has in `on`.
 
 use super::Service;
-use crate::job::{By, Job, now};
+use crate::job::{By, Job, Status, now};
 use crate::json::{has, text};
 use crate::timers::Switch;
-use crate::{command, job, json, timers};
+use crate::{command, job, json, pipeline, timers};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -74,6 +74,7 @@ impl Service {
     }
 
     /// Starts each pipeline of a project that listens to a hook. `job` has pulled it, if one has, and waits for none of them.
+    /// A timer starts none whose job of an earlier time is still in line: one is enough, as it looks at the world when it begins.
     pub(super) fn pull(
         &mut self,
         hook: &str,
@@ -83,6 +84,11 @@ impl Service {
         by: By,
         job: Option<&Job>,
     ) {
+        let in_line = if by == By::Timer {
+            self.by_age(Status::InLine)
+        } else {
+            vec![]
+        };
         let mut say = |text: &str, level: &str| match job {
             Some(job) => self.tell(job, text, level),
             // The job says it itself, and is forgotten with that when it finds nothing.
@@ -101,8 +107,13 @@ impl Service {
             let level = if by == By::Timer { "back" } else { "plain" };
             say(&format!("The hook {hook}: nothing listens to it"), level);
         }
-        let mut jobs = vec![];
-        for (name, made) in listeners {
+        let (mut jobs, mut waiting) = (vec![], vec![]);
+        for (file, made) in listeners {
+            if let Some(job) = in_line.iter().find(|j| j.waits_for_timer(&file, with)) {
+                waiting.push(job.clone().renewed(with));
+                continue;
+            }
+            let name = pipeline::name(&file);
             match made {
                 Ok(mut made) => {
                     made.pulled_by = job.map(|j| j.root.clone());
@@ -117,6 +128,10 @@ impl Service {
         }
         for job in jobs {
             self.begin(job);
+        }
+        for job in waiting {
+            self.tell_start(&job); // it is in line no more when its pipeline is not `single` now
+            self.jobs.insert(job.id.clone(), job);
         }
     }
 

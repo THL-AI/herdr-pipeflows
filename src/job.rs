@@ -35,7 +35,8 @@ pub enum By {
     Timer,
 }
 
-/// The steps are those of the file when the job was started, so a change of the file does not touch it.
+/// The steps are those of the file when the job was started, so a change of the file does not touch it. Only one of a timer
+/// that is still in line is `renewed`.
 /// A new field needs `#[serde(default)]`, here and in `Refusal`, `Run` and `Tab`: the files of the versions before do not have
 /// it, and a job whose file cannot be read is lost to the user.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -210,6 +211,9 @@ pub fn from_file(file: Value) -> Result<Job, String> {
     Ok(job)
 }
 
+/// The `input` of a job when its timer gives none.
+const NO_INPUT: &str = "(started by a timer)";
+
 /// Seconds since 1970.
 pub fn now() -> f64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -303,8 +307,8 @@ pub fn make(o: &Start) -> Result<Job, String> {
     Ok(job)
 }
 
-/// The name of a pipeline that listens to a hook, and its new job or why it cannot start.
-pub type Listener = (String, Result<Job, String>);
+/// The file of a pipeline that listens to a hook, and its new job or why it cannot start.
+pub type Listener = (PathBuf, Result<Job, String>);
 
 /// What each pipeline that listens to this hook makes of it. `pipeflows hook` says it at once,
 /// and the service begins them.
@@ -316,7 +320,7 @@ pub fn pulled(
     by: By,
 ) -> Result<Vec<Listener>, String> {
     let files = folders::listeners(repo, hook)?;
-    let made = files.iter().map(|file| {
+    let made = files.into_iter().map(|file| {
         let start = Start {
             file: &file.to_string_lossy(),
             set: with.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
@@ -324,7 +328,8 @@ pub fn pulled(
             by,
             ..Start::default()
         };
-        (pipeline::name(file), make(&start))
+        let made = make(&start);
+        (file, made)
     });
     Ok(made.collect())
 }
@@ -440,6 +445,48 @@ impl Job {
         self.arrive();
         if p["single"] == true {
             self.status = Status::InLine;
+        }
+    }
+
+    /// Whether a timer has started it, and not a job that a timer has started.
+    fn is_of_timer(&self) -> bool {
+        self.by == By::Timer && self.parent.is_none()
+    }
+
+    /// Whether a timer has started it from this file and with these inputs, and it is still in line. `with` may hold more than
+    /// the pipeline takes.
+    pub fn waits_for_timer(&self, file: &Path, with: &BTreeMap<String, String>) -> bool {
+        let is_given = |(name, value): (&String, &String)| match with.get(name) {
+            Some(given) => given == value,
+            None => name == "input" && value == NO_INPUT,
+        };
+        self.status == Status::InLine
+            && self.is_of_timer()
+            && Path::new(&self.file) == file
+            && self.results.iter().all(is_given)
+    }
+
+    /// The same job, in line since the same time, with all that its file says now. When that starts nothing, such as while it
+    /// is not valid, the job stays as it is. So does one that no timer has started.
+    pub fn renewed(self, with: &BTreeMap<String, String>) -> Job {
+        if !self.is_of_timer() {
+            return self;
+        }
+        let start = Start {
+            file: &self.file,
+            set: with.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
+            by: By::Timer,
+            ..Start::default()
+        };
+        let Ok(new) = make(&start) else {
+            return self;
+        };
+        Job {
+            root: self.root,
+            id: self.id,
+            created: self.created,
+            since: self.since,
+            ..new
         }
     }
 
@@ -590,8 +637,7 @@ impl Job {
         let is_command = |s: &Value| has(s, "run");
         let is_fine = |r: &Run| [Outcome::Done, Outcome::Stopped].contains(&r.outcome);
         let is_last = |e: &Value| e["when"] == "done" || e["when"] == "ended";
-        self.by == By::Timer
-            && self.parent.is_none()
+        self.is_of_timer()
             && self.status == Status::Done
             && self.cards == 0
             && !self.has_pulled
@@ -746,8 +792,7 @@ fn given(p: &Value, from: usize, o: &Start) -> Result<BTreeMap<String, String>, 
         }
     }
     if o.by == By::Timer && has(p, "input") {
-        let text = || "(started by a timer)".into();
-        out.entry("input".into()).or_insert_with(text);
+        out.entry("input".into()).or_insert_with(|| NO_INPUT.into());
     }
     if from == 0 {
         if !o.text.is_empty() && out.insert(names[0].into(), o.text.into()).is_some() {
