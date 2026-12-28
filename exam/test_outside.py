@@ -412,6 +412,59 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertEqual(len(self.calls()), 5, "the check alone is repeated")
 
+    def test_a_wrong_input_is_corrected_on_the_card(self):
+        step = lambda id, needs, run, **kw: {"id": id, "title": id.title(), "kind": "check", "needs": needs, "gives": id + "-out", "run": run, **kw}
+        look = step("look", ["n"], 'echo "looked at $IN_N"; [ "$IN_N" = 12 ]')
+        last = step("last", ["n", "look-out"], 'echo "$IN_N" > "$FAKE/last"')
+        offers = lambda c: [(o["choice"], o.get("note", False)) for o in c["options"]]
+        one, two = {"inputs": {"n": "a number"}}, {"inputs": {"n": "a number", "m": "more"}}
+        long = "#12 " + "x" * 5000
+        id = self.begin(look, agent("build", ["n"]), last, answers=[{}], text=long, **one)
+        c = self.card(id)
+        self.assertEqual((c["kind"], offers(c)), ("stuck", [("again", False), ("change", True), ("cancel", False)]))
+        self.assertIn("n", re.findall(r"\w+", c["options"][1]["label"]))
+        shown = c["brief"][c["brief"].index(c["options"][1]["label"]):]
+        self.assertIn("#12 xxx", shown)
+        self.assertLess(len(shown), 1000, "a long value is shortened")
+        for empty in ([], [""], [" \n"]):
+            self.assertTrue(self.run_("answer", id, c["id"], "change", *empty, code=1).strip(), "with a reason")
+        self.assertEqual(self.card(id)["id"], c["id"], "the card stays")
+        self.pick(id, "change", "13")
+        c = self.card(id)
+        self.assertIn("looked at 13", c["why"])
+        self.assertIn("13", c["brief"][c["brief"].index(c["options"][1]["label"]):], "the present value")
+        self.pick(id, "change", "12")
+        self.job(id, "done")
+        self.assertIn("# n\n\n12\n", self.calls()[0]["prompt"])
+        self.assertEqual((self.d / "last").read_text(), "12\n")
+        self.assertTrue(any(e["job"] == id and "changed" in e["text"] and "12" in e["text"] for e in self.state()["feed"]))
+        # A route with a command is the same.
+        route = {"id": "way", "title": "Way", "kind": "route", "needs": ["n"], "run": 'echo "$IN_N"', "to": {"12": "last", "no": "end"}}
+        id = self.begin(route, step("last", ["n"], 'echo "$IN_N" >> "$FAKE/last"'), text="nope", **one)
+        self.assertEqual(offers(self.pick(id, "change", "12")), [("again", False), ("change", True), ("cancel", False)])
+        self.job(id, "done")
+        self.assertEqual((self.d / "last").read_text(), "12\n12\n")
+        # Several inputs, or none.
+        no_change = [("again", False), ("cancel", False)]
+        id = self.begin(step("look", ["n", "m"], "false"), text="1", args=["--set", "m=2"], **two)
+        self.assertEqual(offers(self.card(id)), no_change)
+        id = self.begin(step("first", ["n"], "true"), step("look", ["first-out"], "false"), text="1", **one)
+        self.assertEqual(offers(self.card(id)), no_change)
+        # What did not come from the user.
+        self.file("sub", step("look", ["n"], "false"), **one)
+        id = self.begin({"id": "call", "title": "Call", "kind": "pipeline", "pipeline": "sub", "with": {"n": "n"}, "gives": "called"}, text="1", **one)
+        self.assertEqual(offers(self.card(self.job(id, "waiting")["child"])), no_change)
+        self.run_("hook", "sub", "--set", "n=1")
+        self.assertEqual(offers(self.until(lambda s: next((c for c in s["cards"] if c["job"].startswith("sub-")), None))), no_change)
+
+    def test_an_agent_that_goes_on_gets_a_changed_input(self):
+        test = {**TEST, "needs": ["input", "build-out"], "run": 'echo looked; [ "$IN_INPUT" = right ] && grep -q good a.txt'}
+        id = self.begin(ONLY, test, answers=[{}, {}, GOOD], text="wrong")
+        self.pick(id, "change", "right", kind="stuck")
+        self.job(id, "done")
+        last = self.calls()[2]
+        self.assertEqual((last["same"], "# input\n\nright\n" in last["prompt"], "looked" in last["prompt"]), (True, True, True))
+
     def test_a_no_starts_the_counts_anew(self):
         step = lambda id, needs, **kw: {**HOOK, "id": id, "title": id.title(), "needs": [needs], "gives": id + "-out", **kw}
         id = self.begin(step("work", "input", run='echo x >> "$FAKE/work"'),

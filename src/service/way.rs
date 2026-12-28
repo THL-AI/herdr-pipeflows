@@ -243,7 +243,12 @@ impl Service {
                 format!("{before}{note}")
             }
         };
-        let said = format!("You: {}{}", text(option, "label"), and(". "));
+        let input = job.typed_input().filter(|_| option["choice"] == "change");
+        let input = input.map(String::from);
+        let said = match &input {
+            Some(name) => format!("You changed “{name}” to: {}", one_line(note, 200)),
+            None => format!("You: {}{}", text(option, "label"), and(". ")),
+        };
         self.tell(job, &said, "you");
         if option["choice"] == "go" {
             // The thread asks again if it takes as long once more.
@@ -278,7 +283,7 @@ impl Service {
                 }
             }
             _ => {
-                // `again` or `reply`: the step runs once more. A word from the user is a new beginning.
+                // `again`, `change` or `reply`: the step runs once more. A word from the user is a new beginning.
                 job.rounds.remove(text(&step, "id"));
                 job.errors = 0;
                 job.interrupted = false;
@@ -287,6 +292,10 @@ impl Service {
                 } else {
                     note.into()
                 };
+                if let Some(name) = input {
+                    job.change_input(&name, note);
+                    job.reply.clear(); // it is no word to an agent
+                }
                 job.arrive();
             }
         }
@@ -456,15 +465,21 @@ impl Service {
 
     /// Asks the user what to do.
     fn stuck(&mut self, job: &mut Job, ask: &str, why: &str) {
-        let is_call = job.steps[job.at]["kind"] == "pipeline";
-        let mut again = if is_call {
-            option("again", "Start it again") // it would not get a note
-        } else {
+        // Only an agent reads a note.
+        let mut again = if job.steps[job.at]["kind"] == "pipeline" {
+            option("again", "Start it again")
+        } else if job.is_by_agent() {
             with_note("again", "Try again")
+        } else {
+            option("again", "Try again")
         };
         again["primary"] = json!(true);
+        let mut options = vec![again];
+        if let Some(name) = job.typed_input() {
+            options.push(with_note("change", &format!("Change “{name}”")));
+        }
         let said = ("What went wrong", &*clip(why, 1500));
-        self.card(job, "stuck", ask, why, vec![again], said);
+        self.card(job, "stuck", ask, why, options, said);
     }
 
     /// Makes the job wait for the user. Each card also offers to cancel. `said` is the main part of what they read, with its heading.
