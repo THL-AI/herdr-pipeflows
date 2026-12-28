@@ -180,8 +180,7 @@ fn row(
         spent += job.waits.get(text(&job.steps[i], "id")).unwrap_or(&0.0);
         if i == job.at {
             spent += match child {
-                Some(child) if child.status == Status::InLine => 0.0,
-                Some(child) => now() - child.start(),
+                Some(child) => child.seconds(),
                 None if job.is_running() => now() - job.begun,
                 None if job.card.is_some() => now() - job.since,
                 None => 0.0,
@@ -189,7 +188,6 @@ fn row(
         }
         rounded(spent, 5)
     };
-    let end = if job.is_over() { job.since } else { now() };
     let title_of = |id: &str| {
         let step = job.steps.iter().find(|s| s["id"] == id);
         step.map_or("", |s| text(s, "title"))
@@ -225,7 +223,7 @@ fn row(
         "parent": job.parent, "child": child.map(|c| &c.id), "children": job.children,
         "space": tab::space(job), "terms": terms,
         "spent": all.map(spent).collect::<Vec<_>>(),
-        "total": rounded(end - job.created, 10), "waited": rounded(job.waited(jobs), 10),
+        "total": rounded(job.seconds(), 10), "waited": rounded(job.waited(jobs), 10),
         "results": results,
     })
 }

@@ -122,7 +122,7 @@ A called pipeline is a job of its own, with a `parent`. Lists marked with ⁑ ha
 | `space` | Its space in Herdr |
 | `terms` | ⁑ Address of the tab of its agent in Herdr, or null |
 | `spent` | ⁑ Seconds, with those waiting for the user |
-| `total` | Seconds from its start to its end, or until now |
+| `total` | Seconds from its start to its end, or until now. The time in line of a `single` pipeline is not in it: a job that is still in line, or was cancelled there, has 0 |
 | `waited` | Of these, waiting for the user |
 | `results` | The last 12 runs of steps: `step` (title), `outcome` (`done`, `failed`, `ask`, `error`, `limit`, `stopped`), `text` (short) |
 
@@ -209,7 +209,7 @@ What a pipeline takes: the average of its last finished jobs, or one job alone. 
 | Field | Holds |
 |---|---|
 | `jobs` | How many jobs these are |
-| `seconds`, `waited` | From start to end, and of these waiting for the user; null without a job |
+| `seconds`, `waited` | From start to end, without the time in line of a `single` pipeline, and of these waiting for the user; null without a job |
 | `usd` | Price in dollars, or null when it is not known |
 | `priced` | For how many of the jobs a price is known |
 | `steps` | List with one entry for each step |
