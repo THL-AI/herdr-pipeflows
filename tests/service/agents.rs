@@ -510,3 +510,60 @@ It was started with:
     job(&d, &id, "done");
     until("the tab is closed", || (!is_alive(&tried)).then_some(()));
 }
+
+#[test]
+fn the_next_question_in_the_tab_gets_a_card_of_its_own() {
+    let d = folder("next-question");
+    let _agents = Agents(&d);
+    // It goes from one question to the next in one move, so nobody can see it at work in between.
+    let sh = r#"
+        ask() {
+            printf '{"status": {"state": "blocked", "msg": "%s"}, "turn": 0}' "$1" > "$TERM_DIR/asks"
+            mv "$TERM_DIR/asks" "$TERM_DIR/status"
+            until [ -e "$FAKE/$2" ]; do sleep 0.05; done
+        }
+        ask "" one; ask "may I read?" two; ask "may I delete?" three"#;
+    let _service = serve_agents(&d, json!([{"sh": sh}]));
+    let id = start_agent(&d, &["it"]);
+    let questions = [
+        ("A needs an answer in its tab", "one"),
+        ("A asks: may I read?", "two"),
+        ("A asks: may I delete?", "three"),
+    ];
+    let mut shown = Duration::ZERO;
+    for (n, (ask, answer)) in questions.iter().enumerate() {
+        let card = || {
+            let cards = try_state(&d)?["cards"].as_array().unwrap().clone();
+            assert!(cards.len() <= 1, "{cards:?}");
+            cards.into_iter().find(|c| c["ask"] == *ask)
+        };
+        let first = until(ask, card);
+        assert_eq!(
+            (&first["id"], &first["kind"]),
+            (&json!(n + 1), &json!("tab"))
+        );
+        // Many looks later it is still the same.
+        let wait = Duration::from_secs(1);
+        std::thread::sleep(wait);
+        shown += wait;
+        let now = card().expect(ask);
+        assert_eq!((&now["id"], &now["since"]), (&first["id"], &first["since"]));
+        fs::write(d.join(answer), "").unwrap();
+    }
+    let j = job(&d, &id, "done");
+    assert!(state(&d)["cards"].as_array().unwrap().is_empty());
+    let mut told: Vec<String> = feed(&d, "you");
+    told.reverse();
+    assert_eq!(told, questions.map(|(ask, _)| ask));
+
+    let file = j["file"].as_str().unwrap();
+    let (code, out, err) = run(&d, &["numbers", "--file", file, "--job", &id, "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let numbers: Value = serde_json::from_str(&out).unwrap();
+    let seconds = |of: &Value, what: &str| of[what].as_f64().unwrap();
+    let step = &numbers["steps"][0];
+    let waited = seconds(step, "waited");
+    assert!(waited >= shown.as_secs_f64(), "{waited}");
+    let both = waited + seconds(step, "seconds");
+    assert!(both <= seconds(&numbers, "seconds"), "counted twice: {out}");
+}

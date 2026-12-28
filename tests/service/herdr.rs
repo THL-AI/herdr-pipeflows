@@ -481,3 +481,29 @@ fn the_tab_of_a_try_that_came_too_late_is_closed_beside_the_work() {
         (!is_alive(&agents(&d)[0]) && !file.exists()).then_some(())
     });
 }
+
+#[test]
+fn a_late_card_stays_the_same_while_the_words_of_the_error_change() {
+    let d = folder("herdr-words");
+    let _agents = Agents(&d);
+    make_fakes(&d, json!([{"forget": 1}]));
+    let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 0.1, "silentMinutes": 0.005}"#;
+    fs::write(d.join("home/settings.json"), settings).unwrap();
+    herdr_first(
+        &d,
+        "if a[0] == 'read': open(d.parent / 'refused', 'a').write('x'); sys.exit(f'no {time.time_ns()}')",
+    );
+    let _service = serve_fakes(&d, &[]);
+    start_agent(&d, &["it"]);
+    let card = || try_state(&d)?["cards"].as_array().unwrap().first().cloned();
+    let first = until("it is late", card);
+    assert_eq!(first["kind"], "late");
+    let refused = || fs::read(d.join("refused")).unwrap().len();
+    let before = refused();
+    until("many more errors", || {
+        (refused() > before + 10).then_some(())
+    });
+    let now = card().unwrap();
+    assert_eq!((&now["id"], &now["ask"]), (&first["id"], &first["ask"]));
+    assert_eq!(feed(&d, "you").len(), 1);
+}
