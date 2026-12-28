@@ -1,6 +1,6 @@
 //! `pipeflows numbers`: what the steps of a pipeline take, from its jobs, and what their agents cost.
 
-use crate::job::{Job, Status, now};
+use crate::job::{Job, Status};
 use crate::json::{list, text};
 use crate::prices::{self, Prices};
 use crate::{folders, inbox, pipeline, state};
@@ -46,9 +46,8 @@ pub fn numbers(asked: &Asked) -> Result<String, String> {
         let usd = step["usd"].as_f64().filter(|_| whole > 0.0);
         step["share"] = json!(usd.map_or(0.0, |usd| usd / whole));
     }
-    let end = |j: &Job| if j.is_over() { j.since } else { now() };
     let out = json!({
-        "jobs": jobs.len(), "seconds": mean(jobs.iter().map(|j| end(j) - j.created)),
+        "jobs": jobs.len(), "seconds": mean(jobs.iter().map(Job::seconds)),
         "waited": mean(jobs.iter().map(|j| j.waited(&all.jobs))),
         "usd": mean(totals.iter().flatten().copied()), "priced": totals.iter().flatten().count(), "steps": steps,
     });

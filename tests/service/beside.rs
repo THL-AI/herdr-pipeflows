@@ -64,12 +64,67 @@ fn a_single_pipeline_is_free_after_the_last_commands_of_a_cancelled_job() {
     });
 }
 
+/// The time in line is in neither the state nor the numbers, and also not in the step that called the one in line.
+#[test]
+fn the_time_in_line_is_not_time_that_a_job_takes() {
+    let d = folder("time-in-line");
+    make_repo(&d);
+    let steps = json!([step(
+        "a",
+        json!({"run": "[ \"$IN_INPUT\" != first ] || until [ -e ../go ]; do sleep 0.05; done"})
+    )]);
+    write_pipeline(&d, "one", steps, json!({"single": true}));
+    let calls = json!([call("one", json!({"else": "end"}))]);
+    write_pipeline(&d, "p", calls, json!({}));
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 3}"#).unwrap();
+    let _service = serve(&d);
+    let first = start_pipeline(&d, "one", &["first"]);
+    job(&d, &first, "working");
+    let second = start_pipeline(&d, "one", &["second"]);
+    let third = start_pipeline(&d, "one", &["third"]);
+    let caller = start_pipeline(&d, "p", &["fourth"]);
+    let called = until("the called one is in line", || {
+        let j = job(&d, &caller, "queued");
+        j["child"].as_str().map(String::from)
+    });
+    let seconds = |id: &str| {
+        numbers_with(&d, "one", &["--job", id])["seconds"]
+            .as_f64()
+            .unwrap()
+    };
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(seconds(&second), 0.0);
+    for id in [&third, &called] {
+        assert_eq!(run(&d, &["cancel", id]).0, 0);
+        assert_eq!(job(&d, id, "cancelled")["total"], 0);
+        assert_eq!(seconds(id), 0.0);
+    }
+    // The caller had begun, but its step has only waited for one that never did.
+    let j = job(&d, &caller, "done");
+    assert!(j["total"].as_i64() >= Some(10), "{}", j["total"]);
+    assert_eq!(j["spent"], json!([0]));
+
+    put_beside(&d, "go");
+    let total = &job(&d, &first, "done")["total"];
+    assert!(total.as_i64() >= Some(10), "{total}");
+    assert_eq!(job(&d, &second, "done")["total"], 0);
+    let n = numbers_with(&d, "one", &["--job", &second]);
+    let (whole, step) = (&n["seconds"], &n["steps"][0]["seconds"]);
+    let more = whole.as_f64().unwrap() - step.as_f64().unwrap();
+    assert!((0.0..4.0).contains(&more), "{whole}, its step {step}");
+}
+
 /// What `numbers` says of a pipeline, for a user whose home is `me`.
 fn numbers(d: &Path, name: &str) -> Value {
+    numbers_with(d, name, &[])
+}
+
+fn numbers_with(d: &Path, name: &str, more: &[&str]) -> Value {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
     command
         .args(["numbers", "--json", "--file"])
         .arg(d.join(format!("shop/.pipeflows/{name}.json")))
+        .args(more)
         .env("PIPEFLOWS_HOME", d.join("home"))
         .env("HOME", d.join("me"))
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -426,6 +481,39 @@ fn a_timer_that_was_changed_stopped_and_deleted() {
     });
     drop(service);
     assert_eq!(pulls(), 2);
+}
+
+/// When the timer is due again and its pipeline is not `single` any more, the job in line begins, however old it is.
+#[test]
+fn a_job_of_a_timer_that_leaves_the_line_has_just_begun() {
+    let d = folder("timer-leaves-line");
+    let wait = "until [ -e ../go ]; do sleep 0.05; done";
+    let steps = json!([step("a", json!({"run": wait}))]);
+    write_pipeline(&d, "p", steps.clone(), json!({"single": true}));
+    fs::write(d.join("home/settings.json"), r#"{"maxParallel": 3}"#).unwrap();
+    let _service = serve(&d);
+    let first = start_pipeline(&d, "p", &["first"]);
+    job(&d, &first, "working");
+    let timer = r#"{"every": "1h", "hook": "p"}"#;
+    let file = "shop/.pipeflows/timers.json";
+    assert_eq!(run(&d, &["timer-save", "--file", file, "on", timer]).0, 0);
+    let second = until("the job of the timer is in line", || {
+        let state = try_state(&d)?;
+        let mut jobs = state["jobs"].as_array().unwrap().iter();
+        let job = jobs.find(|j| j["id"] != *first && j["status"] == "queued")?;
+        job["id"].as_str().map(String::from)
+    });
+    std::thread::sleep(Duration::from_secs(7));
+    write_pipeline(&d, "p", steps, json!({}));
+    let timer = state(&d)["timetable"][0]["id"].clone();
+    for (word, is_on) in [("off", false), ("on", true)] {
+        assert_eq!(run(&d, &["timer", timer.as_str().unwrap(), word]).0, 0);
+        until("the timer is switched", || {
+            (try_state(&d)?["timetable"][0]["on"] == is_on).then_some(())
+        });
+    }
+    assert_eq!(job(&d, &second, "working")["total"], 0);
+    put_beside(&d, "go");
 }
 
 #[test]
