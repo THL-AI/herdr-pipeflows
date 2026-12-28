@@ -871,6 +871,19 @@ class Test(unittest.TestCase):
         prompt = self.calls()[0]["prompt"]
         self.assertEqual(("SECOND" in prompt, "FIRST" in prompt), (True, False), "without `gives` it is the result of the last step")
 
+    def test_a_long_output_of_a_command_reaches_the_next_step(self):
+        lines = lambda n: "\n".join(f"line {i} of the log" for i in range(n))
+        look = lambda n: {**HOOK, "run": f'for i in $(seq 0 {n - 1}); do echo "line $i of the log"; done'}
+        self.file("sub", look(150), **self.N)
+        id = self.begin({**look(150), "needs": ["input"]}, agent("a", ["seen"]),
+                        {**look(20000), "id": "much", "gives": "much-out", "needs": ["input"]}, agent("b", ["much-out"]),
+                        self.CALL, self.LAST, answers=[{}, {}, {}])
+        self.job(id, "done")
+        a, b, c = [x["prompt"] for x in self.calls()]
+        self.assertTrue(lines(150) in a, "a part of a short log is missing")  # assertIn would print it all
+        self.assertTrue(all(f"line {n} of the log\n" in b for n in (0, 19999)), "of a very long log the beginning or the end is missing")
+        self.assertTrue(lines(150) in c, "a part of what a called pipeline gave is missing")
+
     def test_a_card_shows_what_a_called_pipeline_wrote_for_the_user(self):
         self.file("sub", {**ONLY, "needs": ["n"]}, **self.N)
         id = self.begin(self.CALL, {**ASK, "needs": ["subbed"]}, answers=[{"about": "The LED should be on.", "brief": "- look at the lamp"}])
