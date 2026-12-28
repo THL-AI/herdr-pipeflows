@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 
 /// The line in the feed about work that is kept.
 fn kept(d: &Path, id: &str) -> bool {
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
-    let state: Value = serde_json::from_str(&state).unwrap();
+    let state = state(d);
     let mut feed = state["feed"].as_array().unwrap().iter();
     let is_said = feed.any(|e| {
         e["job"] == id
@@ -81,7 +80,7 @@ fn a_git_that_points_to_the_project_does_no_harm() {
         ("git add .; git rev-parse --show-toplevel", false),
         ("git commit -q --allow-empty -m x", true),
     ] {
-        let id = start_with(&d, &[run], json!({"run": "git status"}), &["x"]);
+        let id = start_with(&d, &[run], json!({"setup": {"run": "git status"}}), &["x"]);
         job(&d, &id, "done");
         assert_eq!(kept(&d, &id), is_kept, "{run}");
         assert_eq!(in_shop(&d, look), before, "{run}");
@@ -249,20 +248,8 @@ fn what_a_hook_starts_waits_until_the_copy_of_the_job_before_it_is_cleared_up() 
     let d = folder("slow-next");
     make_repo(&d);
     fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
-    let write = |name: &str, steps: Value, more: Value| {
-        let mut p = json!({"name": name, "about": "x", "input": "x", "steps": steps});
-        for (key, value) in more.as_object().unwrap() {
-            p[key] = value.clone();
-        }
-        let file = format!("shop/.pipeflows/{name}.json");
-        fs::write(d.join(file), p.to_string()).unwrap();
-    };
-    let begin = |name: &str| {
-        let file = format!("shop/.pipeflows/{name}.json");
-        let (code, id, err) = run(&d, &["start", "--file", &file, "feat-1"]);
-        assert_eq!(code, 0, "{err}");
-        id.trim().to_string()
-    };
+    let write = |name: &str, steps: Value, more: Value| write_pipeline(&d, name, steps, more);
+    let begin = |name: &str| start_pipeline(&d, name, &["feat-1"]);
     let commit = "git checkout -q -b \"$IN_INPUT\"; echo two > a.txt; git commit -qam two";
     let next = json!({"on": [{"when": "done", "hook": "next", "with": {"input": "input"}}]});
     write("first", json!([step("a", json!({"run": commit}))]), next);
@@ -279,12 +266,8 @@ fn what_a_hook_starts_waits_until_the_copy_of_the_job_before_it_is_cleared_up() 
     write("calls", json!([call("other", json!({}))]), listens());
     write("other", json!([step("a", json!({}))]), json!({}));
 
-    let state = || -> Value {
-        let text = fs::read_to_string(d.join("home/state.json")).unwrap();
-        serde_json::from_str(&text).unwrap()
-    };
     let of = |name: &str| {
-        let state = state();
+        let state = state(&d);
         let mut jobs = state["jobs"].as_array().unwrap().iter();
         jobs.find(|j| j["pipeline"] == name && j["title"] == "feat-1")
             .cloned()
@@ -299,7 +282,7 @@ fn what_a_hook_starts_waits_until_the_copy_of_the_job_before_it_is_cleared_up() 
             assert_eq!((&j["status"], &j["note"]), expected, "{name}");
             assert_eq!(j["children"], json!({}), "{name}");
         }
-        assert_eq!(state()["cards"], json!([]));
+        assert_eq!(state(&d)["cards"], json!([]));
     };
 
     fs::write(d.join("hang-remove"), "").unwrap();
@@ -361,11 +344,7 @@ fn what_an_agent_starts_by_a_hook_waits_for_the_copy_too() {
             env!("CARGO_BIN_EXE_pipeflows")
         );
         make_fakes(&d, json!([{"sh": pull}]));
-        let write = |name: &str, step: Value| {
-            let p = json!({"name": name, "about": "x", "input": "x", "steps": [step]});
-            let file = d.join(format!("shop/.pipeflows/{name}.json"));
-            fs::write(file, p.to_string()).unwrap();
-        };
+        let write = |name: &str, step: Value| write_pipeline(&d, name, json!([step]), json!({}));
         write("work", by_agent("a", "x", json!({})));
         write("outer", call("work", json!({})));
         let run_it = "git checkout -q \"$IN_INPUT\" && cat a.txt";
@@ -375,21 +354,17 @@ fn what_an_agent_starts_by_a_hook_waits_for_the_copy_too() {
         assert_eq!(code, 0, "{err}");
         fs::write(d.join("hang-remove"), "").unwrap();
         let _service = serve_fakes(&d, &[("PATH", &slow_git(&d))]);
-        let file = format!("shop/.pipeflows/{first}.json");
-        let (code, id, err) = run(&d, &["start", "--file", &file, "it"]);
-        assert_eq!(code, 0, "{err}");
-        let id = id.trim();
+        let id = start_pipeline(&d, first, &["it"]);
         until("git hangs", || {
             d.join("hangs-remove").exists().then_some(())
         });
         is_awake(&d); // there is a free place now
 
-        let text = fs::read_to_string(d.join("home/state.json")).unwrap();
-        let state: Value = serde_json::from_str(&text).unwrap();
+        let state = state(&d);
         let find = |list: &str, key: &str, value: &str| {
             let mut all = state[list].as_array().unwrap().iter();
             let found = all.find(|x| x[key] == value).cloned();
-            found.unwrap_or_else(|| panic!("no {value} in {text}"))
+            found.unwrap_or_else(|| panic!("no {value} in {state}"))
         };
         let next = find("jobs", "pipeline", "next");
         let expected = (
@@ -444,8 +419,8 @@ fn a_copy_that_git_does_not_clear_up_in_time() {
     let id = start(&d, &["true"], &["x"]);
     job(&d, &id, "done");
     assert!(kept(&d, &id));
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
-    assert!(state.contains(&format!("{id}, as git did not answer in time")));
+    let said = state(&d).to_string();
+    assert!(said.contains(&format!("{id}, as git did not answer in time")));
     assert!(d.join("home/work").join(&id).join("a.txt").exists());
     assert_eq!(copies(), 2);
     fs::remove_file(d.join("hang-status")).unwrap();
@@ -458,12 +433,11 @@ fn a_copy_that_git_does_not_clear_up_in_time() {
     assert!(!kept(&d, &id));
     let old = d.join(format!("home/work/{id}.old"));
     assert!(old.join("1/.git").exists() && !old.join("1/a.txt").exists());
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
     let said = format!(
         "Leftovers that could not be deleted are in {}.",
         old.display()
     );
-    assert!(state.contains(&said));
+    assert!(state(&d).to_string().contains(&said));
 }
 
 /// Git reads what it knows of all worktrees before it moves or removes one, and gives up when one of them goes meanwhile.
@@ -527,12 +501,11 @@ fn leftovers_that_cannot_be_deleted_are_told_and_stop_no_new_copy() {
             return;
         }
         assert!(left.join("f").exists());
-        let state = fs::read_to_string(d.join("home/state.json")).unwrap();
         let said = format!(
             "Leftovers that could not be deleted are in {}.",
             old.display()
         );
-        assert_eq!(state.matches(&said).count(), times);
+        assert_eq!(state(&d).to_string().matches(&said).count(), times);
         service.end("-TERM");
         assert_eq!(in_shop(&d, "git worktree list").lines().count(), 1);
         if times == 1 {
@@ -590,7 +563,7 @@ fn a_remote_that_hangs_holds_up_nobody_else() {
     let _service = serve(&d);
     job(&d, &hanging, "waiting");
     assert_eq!(fetches(), 3);
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state = state(&d).to_string();
     assert!(state.contains("git fetch: It was stopped after 0.02 minutes"));
 }
 
@@ -700,7 +673,8 @@ fn what_setup_brings_and_refuses() {
         &d,
         "mkdir -p deps.ignored/bin; echo tool > deps.ignored/tool; ln -s ../tool deps.ignored/bin/tool; touch -d 2020-01-01 deps.ignored/tool 2> /dev/null || touch -t 202001010000 deps.ignored/tool",
     );
-    let setup = json!({"copy": ["deps.*"], "run": "echo installing; echo ran >> runs.ignored"});
+    let setup =
+        json!({"setup": {"copy": ["deps.*"], "run": "echo installing; echo ran >> runs.ignored"}});
     let look = "cat runs.ignored deps.ignored/bin/tool; readlink deps.ignored/bin/tool; [ deps.ignored/tool -ot a.txt ] && echo old; echo ran-by-a-step >> deps.ignored/tool";
     let mut service = serve(&d);
     let id = start_with(
@@ -732,7 +706,7 @@ fn what_setup_brings_and_refuses() {
     );
 
     // The copy has it already, but the format wants an error.
-    let id = start_with(&d, &["true"], json!({"copy": ["a.txt"]}), &["x"]);
+    let id = start_with(&d, &["true"], json!({"setup": {"copy": ["a.txt"]}}), &["x"]);
     let j = job(&d, &id, "waiting");
     assert_eq!(j["results"][1]["outcome"], "error");
     assert!(
@@ -750,15 +724,14 @@ fn a_long_error_is_one_line_in_the_results_and_whole_on_the_card() {
     let _service = serve(&d);
     let file = "apps/a-long-name-of-a-folder/with-another-one-in-it/.env";
     in_shop(&d, &format!("mkdir -p $(dirname {file}); touch {file}"));
-    let id = start_with(&d, &["true"], json!({"copy": [file]}), &["x"]);
+    let id = start_with(&d, &["true"], json!({"setup": {"copy": [file]}}), &["x"]);
     let j = job(&d, &id, "waiting");
     let error = format!(
         "setup: git does not ignore {file}, so a step could commit it. Put it in .gitignore, or in .git/info/exclude"
     );
     assert!(error.len() > 150);
     assert_eq!(j["results"][1]["text"], error[..150]);
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
-    let state: Value = serde_json::from_str(&state).unwrap();
+    let state = state(&d);
     assert_eq!(state["cards"][0]["why"], error);
 }
 
@@ -767,12 +740,7 @@ fn a_called_pipeline_works_in_the_copy_of_its_caller() {
     let d = folder("calls");
     make_repo(&d);
     let write = |name: &str, setup: &str, steps: Value| {
-        let p = json!({"name": name, "about": "x", "input": "x", "setup": {"run": setup}, "steps": steps});
-        fs::write(
-            d.join(format!("shop/.pipeflows/{name}.json")),
-            p.to_string(),
-        )
-        .unwrap();
+        write_pipeline(&d, name, steps, json!({"setup": {"run": setup}}));
     };
     let step = |id: &str, needs: &str, run: &str| json!({"id": id, "title": id, "kind": "check", "needs": [needs], "gives": format!("{id}-out"), "run": run});
     let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "subbed"});
@@ -793,10 +761,8 @@ fn a_called_pipeline_works_in_the_copy_of_its_caller() {
         json!([look, step("never", "input", "true")]),
     );
     let _service = serve(&d);
-    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
-    assert_eq!(code, 0, "{err}");
-    let id = out.trim();
-    let j = job(&d, id, "done");
+    let id = start_pipeline(&d, "outer", &["it"]);
+    let j = job(&d, &id, "done");
     let inner = job(&d, j["children"]["sub"].as_str().unwrap(), "done");
     assert_eq!(
         (&inner["parent"], &inner["space"]),
@@ -814,7 +780,7 @@ fn a_called_pipeline_works_in_the_copy_of_its_caller() {
     let expected = format!(
         "The pipeline `inner` is done.\n\n## look-out\n\nexit code 1\nouter\ninner\n{home}/work/{id}\nit {home}/tmp/{id}\n"
     );
-    assert_eq!(printed(&d, id, "002-last"), expected);
+    assert_eq!(printed(&d, &id, "002-last"), expected);
     let (_, out, _) = run(&d, &["past", "shop", "1"]);
     let past: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
@@ -824,15 +790,13 @@ fn a_called_pipeline_works_in_the_copy_of_its_caller() {
 
     // One that waits below makes its caller wait too, and the card says whose it is.
     write("inner", "true", json!([step("look", "input", "exit 1")]));
-    let (_, out, _) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
-    let id = out.trim();
-    let j = job(&d, id, "waiting");
+    let id = start_pipeline(&d, "outer", &["it"]);
+    let j = job(&d, &id, "waiting");
     assert_eq!(
         (&j["states"], &j["child"]),
         (&json!(["wait", ""]), &j["children"]["sub"])
     );
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
-    let state: Value = serde_json::from_str(&state).unwrap();
+    let state = state(&d);
     let card = &state["cards"][0];
     assert_eq!((&card["root"], &card["job"]), (&json!(id), &j["child"]));
     assert_eq!(card["work"], format!("{home}/work/{id}"));

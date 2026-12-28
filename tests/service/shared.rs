@@ -1,6 +1,6 @@
 //! What the tests of the service share: the service, its state, starting a job, and the stand-ins for claude and Herdr.
 
-use crate::help::{command, pipeline, run};
+use crate::help::run;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -64,11 +64,22 @@ pub fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
     panic!("it did not come to this: {what}");
 }
 
+/// The state, or nothing if the service has not written it yet. For within `until`.
+pub fn try_state(d: &Path) -> Option<Value> {
+    let text = fs::read_to_string(d.join("home/state.json")).ok()?;
+    Some(serde_json::from_str(&text).expect("never half written"))
+}
+
+/// The state, which must be there.
+#[track_caller]
+pub fn state(d: &Path) -> Value {
+    try_state(d).expect("the service has written its state")
+}
+
 /// The job as the state shows it, as soon as it has this status.
 pub fn job(d: &Path, id: &str, status: &str) -> Value {
     until(&format!("{id} is {status}"), || {
-        let text = fs::read_to_string(d.join("home/state.json")).ok()?;
-        let state: Value = serde_json::from_str(&text).expect("never half written");
+        let state = try_state(d)?;
         let mut jobs = state["jobs"].as_array().unwrap().iter();
         jobs.find(|j| j["id"] == id && j["status"] == status)
             .cloned()
@@ -95,21 +106,41 @@ pub fn make_repo(d: &Path) {
     );
 }
 
-/// Begins a job of a pipeline with these commands. Each needs what the one before gives.
-pub fn start(d: &Path, commands: &[&str], more: &[&str]) -> String {
-    start_with(d, commands, json!({}), more)
-}
-
-/// The same, with a `setup`.
-pub fn start_with(d: &Path, commands: &[&str], setup: Value, more: &[&str]) -> String {
+/// Writes a pipeline into the project, and makes that a repo if it is none.
+/// `more` is what else it has. If that names no `inputs`, it has one, `input`.
+pub fn write_pipeline(d: &Path, name: &str, steps: Value, more: Value) {
     if !d.join("shop/.git").exists() {
         make_repo(d);
     }
-    let mut p: Value = serde_json::from_str(&pipeline("p", command("true"))).unwrap();
-    if setup != json!({}) {
-        p["setup"] = setup;
+    let mut p = json!({"name": name, "about": "x", "steps": steps});
+    if more.get("inputs").is_none() {
+        p["input"] = json!("x");
     }
-    p["steps"] = commands
+    for (key, value) in more.as_object().unwrap() {
+        p[key] = value.clone();
+    }
+    let file = d.join(format!("shop/.pipeflows/{name}.json"));
+    fs::write(file, p.to_string()).unwrap();
+}
+
+/// Starts a pipeline of the project. Returns the id of the job.
+#[track_caller]
+pub fn start_pipeline(d: &Path, name: &str, args: &[&str]) -> String {
+    let file = format!("shop/.pipeflows/{name}.json");
+    let args = [&["start", "--file", &file], args].concat();
+    let (code, out, err) = run(d, &args);
+    assert_eq!(code, 0, "{err}");
+    out.trim().into()
+}
+
+/// Begins a job of a pipeline with these commands. Each needs what the one before gives.
+pub fn start(d: &Path, commands: &[&str], args: &[&str]) -> String {
+    start_with(d, commands, json!({}), args)
+}
+
+/// The same, with what else the pipeline has.
+pub fn start_with(d: &Path, commands: &[&str], more: Value, args: &[&str]) -> String {
+    let steps = commands
         .iter()
         .enumerate()
         .map(|(i, run)| {
@@ -117,11 +148,8 @@ pub fn start_with(d: &Path, commands: &[&str], setup: Value, more: &[&str]) -> S
             json!({"id": format!("s{i}"), "title": format!("S{i}"), "kind": "check", "needs": [needs], "gives": format!("out-{i}"), "run": run})
         })
         .collect();
-    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
-    let args = [&["start", "--file", "shop/.pipeflows/p.json"], more].concat();
-    let (code, out, err) = run(d, &args);
-    assert_eq!(code, 0, "{err}");
-    out.trim().into()
+    write_pipeline(d, "p", steps, more);
+    start_pipeline(d, "p", args)
 }
 
 pub fn printed(d: &Path, id: &str, log: &str) -> String {
@@ -148,9 +176,7 @@ pub fn is_awake(d: &Path) {
     let began = Instant::now();
     assert_eq!(run(d, &["parallel", "3"]).0, 0);
     until("the state shows it", || {
-        let state = fs::read_to_string(d.join("home/state.json")).ok()?;
-        let state: Value = serde_json::from_str(&state).unwrap();
-        (state["maxParallel"] == 3).then_some(())
+        (try_state(d)?["maxParallel"] == 3).then_some(())
     });
     assert!(began.elapsed() < Duration::from_secs(5));
 }
@@ -175,18 +201,10 @@ impl Drop for Rights<'_> {
 
 /// Writes pipelines with one input into the project, and starts the first of them.
 pub fn start_first(d: &Path, pipelines: &[(&str, Value)]) -> String {
-    if !d.join("shop/.git").exists() {
-        make_repo(d);
-    }
     for (name, steps) in pipelines {
-        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps});
-        let file = d.join(format!("shop/.pipeflows/{name}.json"));
-        fs::write(file, p.to_string()).unwrap();
+        write_pipeline(d, name, steps.clone(), json!({}));
     }
-    let file = format!("shop/.pipeflows/{}.json", pipelines[0].0);
-    let (code, out, err) = run(d, &["start", "--file", &file, "it"]);
-    assert_eq!(code, 0, "{err}");
-    out.trim().into()
+    start_pipeline(d, pipelines[0].0, &["it"])
 }
 
 /// A step that needs the input, with what else it has.
@@ -226,6 +244,13 @@ pub fn make_fakes(d: &Path, answers: Value) {
     fs::write(d.join("home/settings.json"), settings).unwrap();
 }
 
+/// Changes the program of the stand-in of Herdr that `make_fakes` has written.
+pub fn change_herdr(d: &Path, old: &str, new: &str) {
+    let hc = fs::read_to_string(d.join("hc")).unwrap();
+    assert_eq!(hc.matches(old).count(), 1, "{old:?} in the stand-in");
+    fs::write(d.join("hc"), hc.replace(old, new)).unwrap();
+}
+
 /// A service that uses these, with more variables.
 pub fn serve_fakes(d: &Path, more: &[(&str, &Path)]) -> Service {
     let pipeflows = Path::new(env!("CARGO_BIN_EXE_pipeflows"));
@@ -240,25 +265,16 @@ pub fn serve_fakes(d: &Path, more: &[(&str, &Path)]) -> Service {
     serve_with(d, &[&fakes, more].concat())
 }
 
+/// Starts a pipeline whose only step is an agent, with these inputs.
 pub fn start_agent(d: &Path, inputs: &[&str]) -> String {
-    make_repo(d);
     let names: Vec<String> = (0..inputs.len()).map(|i| format!("in-{i}")).collect();
     let what: serde_json::Map<_, _> = names.iter().map(|n| (n.clone(), json!("x"))).collect();
     let step = json!({"id": "a", "title": "A", "kind": "agent", "needs": names, "gives": "x", "do": "work"});
-    let p = json!({"name": "p", "about": "x", "inputs": what, "steps": [step]});
-    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
-    let mut args = vec![
-        "start".into(),
-        "--file".into(),
-        "shop/.pipeflows/p.json".into(),
-    ];
-    for (name, text) in names.iter().zip(inputs) {
-        args.extend(["--set".into(), format!("{name}={text}")]);
-    }
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (code, out, err) = run(d, &args);
-    assert_eq!(code, 0, "{err}");
-    out.trim().into()
+    write_pipeline(d, "p", json!([step]), json!({"inputs": what}));
+    let sets = names.iter().zip(inputs);
+    let sets: Vec<String> = sets.map(|(name, text)| format!("{name}={text}")).collect();
+    let args: Vec<&str> = sets.iter().flat_map(|set| ["--set", set]).collect();
+    start_pipeline(d, "p", &args)
 }
 
 /// What claude was told, message by message.
@@ -293,13 +309,10 @@ impl Drop for Agents<'_> {
 
 /// The pipeline `outer` calls `inner`, whose only step is an agent.
 pub fn write_caller(d: &Path) {
-    make_repo(d);
     let inner = json!({"id": "a", "title": "A", "kind": "agent", "needs": ["input"], "gives": "x", "do": "work"});
     let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "y"});
     for (name, step) in [("inner", inner), ("outer", call)] {
-        let p = json!({"name": name, "about": "x", "input": "x", "steps": [step]});
-        let file = d.join(format!("shop/.pipeflows/{name}.json"));
-        fs::write(file, p.to_string()).unwrap();
+        write_pipeline(d, name, json!([step]), json!({}));
     }
 }
 
@@ -316,8 +329,7 @@ pub fn by_agent(id: &str, gives: &str, more: Value) -> Value {
 /// What the user reads on the card of the job.
 pub fn card_text(d: &Path, id: &str) -> String {
     job(d, id, "waiting");
-    let text = fs::read_to_string(d.join("home/state.json")).unwrap();
-    let state: Value = serde_json::from_str(&text).unwrap();
+    let state = state(d);
     let cards = state["cards"].as_array().unwrap();
     let card = cards.iter().find(|c| c["job"] == id).unwrap();
     card["brief"].as_str().unwrap().into()
@@ -329,12 +341,16 @@ pub fn is_told(d: &Path, times: usize) {
     });
 }
 
-/// The texts of the feed with this level, the newest first.
-pub fn feed(d: &Path, level: &str) -> Vec<String> {
-    let text = fs::read_to_string(d.join("home/state.json")).unwrap();
-    let state: Value = serde_json::from_str(&text).unwrap();
-    let mut feed = state["feed"].as_array().unwrap().clone();
+/// The lines of the feed with this level, the newest first.
+pub fn feed_lines(d: &Path, level: &str) -> Vec<Value> {
+    let mut feed = state(d)["feed"].as_array().unwrap().clone();
     feed.retain(|e| e["level"] == level);
+    feed
+}
+
+/// Their texts.
+pub fn feed(d: &Path, level: &str) -> Vec<String> {
+    let feed = feed_lines(d, level);
     let texts = feed.iter().map(|e| e["text"].as_str().unwrap().into());
     texts.collect()
 }

@@ -15,19 +15,18 @@ fn a_single_pipeline_is_free_after_the_last_commands_of_a_cancelled_job() {
     make_repo(&d);
     // The first time the last command takes too long for this service.
     let down = "echo \"$EVENT_TEXT $EVENT_PIPELINE $IN_INPUT\" >> ended; [ -e again ] || { touch again; sleep 50; }; [ ! -e hold ] || until [ -e go ]; do sleep 0.05; done";
-    let p = json!({"name": "one", "about": "x", "input": "x", "single": true,
-        "steps": [step("a", json!({"run": "[ \"$IN_INPUT\" != first ] || sleep 50"}))],
-        "on": [{"when": "ended", "title": "Down", "needs": ["input"], "run": down},
-               {"when": "ended", "title": "Bad", "run": "echo oh no; false"}]});
-    fs::write(d.join("shop/.pipeflows/one.json"), p.to_string()).unwrap();
+    let steps = json!([step(
+        "a",
+        json!({"run": "[ \"$IN_INPUT\" != first ] || sleep 50"})
+    )]);
+    let on = json!([
+        {"when": "ended", "title": "Down", "needs": ["input"], "run": down},
+        {"when": "ended", "title": "Bad", "run": "echo oh no; false"},
+    ]);
+    write_pipeline(&d, "one", steps, json!({"single": true, "on": on}));
     fs::write(d.join("shop/hold"), "").unwrap();
     fs::write(d.join("home/settings.json"), r#"{"maxParallel": 3}"#).unwrap();
-    let start = |input: &str| {
-        let file = "shop/.pipeflows/one.json";
-        let (code, out, err) = run(&d, &["start", "--file", file, input]);
-        assert_eq!(code, 0, "{err}");
-        out.trim().to_string()
-    };
+    let start = |input: &str| start_pipeline(&d, "one", &[input]);
     let mut service = serve(&d);
     let first = start("first");
     job(&d, &first, "working");
@@ -85,16 +84,13 @@ fn prices_come_from_all_agents_and_outlive_their_conversations() {
     let agent = json!({"id": "a", "title": "A", "kind": "agent", "needs": ["input"], "gives": "x", "do": "work"});
     let call = json!({"id": "sub", "title": "Sub", "kind": "pipeline", "pipeline": "inner", "with": {"input": "input"}, "gives": "y"});
     for (name, steps) in [("inner", json!([agent])), ("outer", json!([agent, call]))] {
-        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps});
-        let file = d.join(format!("shop/.pipeflows/{name}.json"));
-        fs::write(file, p.to_string()).unwrap();
+        write_pipeline(&d, name, steps, json!({}));
     }
     let _agents = Agents(&d);
     let answers = json!([{"usd": 1, "written": 10}, {"usd": 2, "written": 20}]);
     let mut service = serve_agents(&d, answers);
-    let (_, out, _) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
-    let id = out.trim();
-    job(&d, id, "done");
+    let id = start_pipeline(&d, "outer", &["it"]);
+    job(&d, &id, "done");
     service.end("-TERM");
 
     // OpenCode knows its conversations by folder and time only. This one began in the last step.
@@ -104,7 +100,7 @@ fn prices_come_from_all_agents_and_outlive_their_conversations() {
     fs::create_dir_all(d.join("me/.local/share/opencode")).unwrap();
     let db = rusqlite::Connection::open(d.join("me/.local/share/opencode/opencode.db")).unwrap();
     db.execute_batch("create table session_v2 (directory, cost, tokens_output, tokens_reasoning, model, time_created)").unwrap();
-    let work = d.join("home/work").join(id).display().to_string();
+    let work = d.join("home/work").join(&id).display().to_string();
     let row = (
         &work,
         0.5,
@@ -184,20 +180,18 @@ fn what_runs_beside_the_work_when_something_goes_back_and_the_service_ends() {
         {"when": "done", "title": "Slow", "run": "echo $$ > ../pid; sleep 50"},
         {"when": "done", "title": "Later", "run": "touch ../later"},
     ]);
-    let p = json!({"name": "p", "about": "x", "input": "x", "steps": steps, "on": on});
-    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
-    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "it"]);
-    assert_eq!(code, 0, "{err}");
+    write_pipeline(&d, "p", steps, json!({"on": on}));
+    let id = start_pipeline(&d, "p", &["it"]);
     let mut service = serve(&d);
-    job(&d, id.trim(), "done");
+    job(&d, &id, "done");
     service.end("-TERM");
 
     let back = fs::read_to_string(d.join("back")).unwrap();
-    assert_eq!(back, format!("p, look: failed. bad, {}\n", id.trim()));
+    assert_eq!(back, format!("p, look: failed. bad, {id}\n"));
     assert!(d.join("quick").exists() && !d.join("later").exists());
     let pid = fs::read_to_string(d.join("pid")).unwrap();
     assert!(!is_alive(pid.trim()), "commands do not outlive the service");
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
+    let state = state(&d).to_string();
     for text in [
         "Quick: done",
         "Slow: failed. The service ended",
@@ -217,9 +211,7 @@ fn done_comes_only_without_a_failure_at_the_end() {
             {"when": "done", "title": "Done", "run": "echo \"$EVENT_PIPELINE\" >> ../done"},
             {"when": "ended", "title": "Ended", "run": "echo \"$EVENT_PIPELINE $EVENT_TEXT\" >> ../ended"},
         ]);
-        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps, "on": on});
-        let file = format!("shop/.pipeflows/{name}.json");
-        fs::write(d.join(file), p.to_string()).unwrap();
+        write_pipeline(&d, name, steps, json!({"on": on}));
     };
     let ask = json!({"id": "ask", "title": "Ask", "kind": "human", "needs": ["input"], "gives": "ask-out", "ask": "Release it?", "else": "end"});
     write("no", json!([ask]));
@@ -268,20 +260,16 @@ fn done_comes_only_without_a_failure_at_the_end() {
         for file in ["done", "ended"] {
             fs::write(d.join(file), "").unwrap();
         }
-        let file = format!("shop/.pipeflows/{name}.json");
-        let (code, id, err) = run(&d, &["start", "--file", &file, "it"]);
-        assert_eq!(code, 0, "{err}");
+        let id = start_pipeline(&d, name, &["it"]);
         if ["no", "caller"].contains(&name) {
             let card = until("the user is asked", || {
-                let text = fs::read_to_string(d.join("home/state.json")).ok()?;
-                let state: Value = serde_json::from_str(&text).unwrap();
-                state["cards"].get(0).cloned()
+                try_state(&d)?["cards"].get(0).cloned()
             });
             let of = card["job"].as_str().unwrap();
             let (code, _, err) = run(&d, &["answer", of, &card["id"].to_string(), "no"]);
             assert_eq!(code, 0, "{err}");
         }
-        job(&d, id.trim(), "done");
+        job(&d, &id, "done");
         // They run one after the other, so with the last `ended` each `done` has run.
         until("all have ended", || {
             (lines("ended").len() >= ended.len()).then_some(())
@@ -297,25 +285,17 @@ fn done_comes_only_without_a_failure_at_the_end() {
 fn a_single_pipeline_with_hooks_and_a_caller() {
     let d = folder("single-hooks");
     make_repo(&d);
-    let write = |name: &str, p: Value| {
-        let file = format!("shop/.pipeflows/{name}.json");
-        fs::write(d.join(file), p.to_string()).unwrap();
-    };
-    write(
-        "one",
-        json!({"name": "one", "about": "x", "input": "x", "single": true, "steps": [step("a", json!({}))],
-            "on": [{"when": "done", "title": "Done", "run": "echo done >> ../log; until [ -e ../go ]; do sleep 0.05; done"},
-                   {"when": "ended", "hook": "after", "with": {"input": "input"}}]}),
-    );
-    write(
-        "after",
-        json!({"name": "after", "about": "x", "input": "x", "steps": [step("a", json!({}))]}),
-    );
-    write(
-        "p",
-        json!({"name": "p", "about": "x", "input": "x", "steps": [call("one", json!({}))],
-            "on": [{"when": "started", "title": "Tell", "run": "echo started >> ../log"}]}),
-    );
+    let on = json!([
+        {"when": "done", "title": "Done", "run": "echo done >> ../log; until [ -e ../go ]; do sleep 0.05; done"},
+        {"when": "ended", "hook": "after", "with": {"input": "input"}},
+    ]);
+    let quick = json!([step("a", json!({}))]);
+    let single = json!({"single": true, "on": on});
+    write_pipeline(&d, "one", quick.clone(), single);
+    write_pipeline(&d, "after", quick, json!({}));
+    let on = json!([{"when": "started", "title": "Tell", "run": "echo started >> ../log"}]);
+    let calls = json!([call("one", json!({}))]);
+    write_pipeline(&d, "p", calls, json!({"on": on}));
     fs::write(d.join("home/settings.json"), r#"{"maxParallel": 3}"#).unwrap();
     let _service = serve(&d);
     let hook = |input: &str| {
@@ -339,10 +319,9 @@ fn a_single_pipeline_with_hooks_and_a_caller() {
     until("the hook of `ended` waits for nothing", || {
         (count("A hook started after from a") == 1).then_some(())
     });
-    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "second"]);
-    assert_eq!(code, 0, "{err}");
+    let id = start_pipeline(&d, "p", &["second"]);
     let in_line = until("it is in line", || {
-        let j = job(&d, id.trim(), "queued");
+        let j = job(&d, &id, "queued");
         let child = j["child"].as_str().map(String::from);
         child.filter(|_| j["note"].as_str().unwrap().contains("in use by first"))
     });
@@ -352,15 +331,14 @@ fn a_single_pipeline_with_hooks_and_a_caller() {
     assert_eq!(count("one started, by one"), 0);
 
     // One that is cancelled in line has not begun, so its hooks are not pulled.
-    assert_eq!(run(&d, &["cancel", id.trim()]).0, 0);
+    assert_eq!(run(&d, &["cancel", &id]).0, 0);
     job(&d, &in_line, "cancelled");
     assert_eq!(count("A hook started after from a"), 1);
-    let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "fourth"]);
-    assert_eq!(code, 0, "{err}");
-    job(&d, id.trim(), "queued");
+    let id = start_pipeline(&d, "p", &["fourth"]);
+    job(&d, &id, "queued");
     assert_eq!(log(), "done\n");
     fs::write(d.join("go"), "").unwrap();
-    job(&d, id.trim(), "done");
+    job(&d, &id, "done");
     until("all is told", || {
         let is_all = count("A hook started one from a") == 2
             && count("one started, by one") == 1
@@ -378,8 +356,7 @@ fn a_timer_that_was_changed_stopped_and_deleted() {
     let file = "shop/.pipeflows/timers.json";
     let command = format!("echo x >> '{}'; false", d.join("log").display());
     let step = step("a", json!({"run": command, "else": "end"}));
-    let p = json!({"name": "p", "about": "Looks", "input": "x", "steps": [step]});
-    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    write_pipeline(&d, "p", json!([step]), json!({"about": "Looks"}));
     let ok = |args: &[&str]| {
         let (code, out, err) = run(&d, args);
         assert_eq!(code, 0, "{args:?}: {err}");
@@ -388,8 +365,7 @@ fn a_timer_that_was_changed_stopped_and_deleted() {
     let pulls = || fs::read_to_string(d.join("log")).unwrap_or_default().len() / 2;
     let timer = |what: &str, test: &dyn Fn(&Value) -> bool| {
         until(what, || {
-            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
-            let state: Value = serde_json::from_str(&state).unwrap();
+            let state = try_state(&d)?;
             state["timetable"].get(0).filter(|t| test(t)).cloned()
         })
     };
@@ -404,8 +380,7 @@ fn a_timer_that_was_changed_stopped_and_deleted() {
     let first = timer("it pulls at once", &|t| t["last"].is_number());
     until("its job runs", || (pulls() == 1).then_some(()));
     let about = until("one that failed stays", || {
-        let state = fs::read_to_string(d.join("home/state.json")).ok()?;
-        let state: Value = serde_json::from_str(&state).unwrap();
+        let state = try_state(&d)?;
         let job = &state["jobs"][0];
         (job["status"] == "done").then(|| job["title"].as_str().unwrap().to_string())
     });
@@ -495,13 +470,11 @@ fn a_new_card_shows_one_notice() {
     make_repo(&d);
     let ask = r#"-e "Fine", $(it's) `so`; \\ & <b>?"#;
     let step = json!({"id": "ok", "title": "OK", "kind": "human", "needs": ["input"], "gives": "yes", "ask": ask});
-    let p = json!({"name": "p", "about": "x", "input": "x", "steps": [step]});
-    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
+    write_pipeline(&d, "p", json!([step]), json!({}));
     let start = || {
-        let (code, id, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "x"]);
-        assert_eq!(code, 0, "{err}");
-        job(&d, id.trim(), "waiting");
-        id.trim().to_string()
+        let id = start_pipeline(&d, "p", &["x"]);
+        job(&d, &id, "waiting");
+        id
     };
 
     // In the place of the programs of Linux and of macOS. It runs until the test has seen the card, but not forever.

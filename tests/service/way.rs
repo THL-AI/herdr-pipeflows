@@ -62,8 +62,7 @@ fn a_no_in_a_called_pipeline_does_not_count_towards_max() {
     // Waits for the next card, looks at its job and at the number of times shown, and answers it.
     let mut pick = |question: &str, times: u64, choice: &str| {
         let (card, j) = until(question, || {
-            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
-            let state: Value = serde_json::from_str(&state).unwrap();
+            let state = try_state(&d)?;
             let card = state["cards"].get(0)?.clone();
             let mut jobs = state["jobs"].as_array().unwrap().iter();
             let j = jobs.find(|j| j["id"] == *id)?.clone();
@@ -118,9 +117,7 @@ fn a_step_is_marked_until_it_is_reached_again() {
     };
     let answer = |question: &str, choice: &str| {
         let card = until(question, || {
-            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
-            let state: Value = serde_json::from_str(&state).unwrap();
-            let card = state["cards"].get(0)?.clone();
+            let card = try_state(&d)?["cards"].get(0)?.clone();
             (card["ask"] == question).then_some(card)
         });
         let (code, _, err) = run(&d, &["answer", &id, &card["id"].to_string(), choice]);
@@ -173,21 +170,13 @@ fn a_case_called_else_and_a_way_back_before_the_start() {
         json!({"run": "[ -e made.ignored ]", "back": {"to": "make", "max": 1}}),
     );
     start_first(&d, &[("q", json!([make, look]))]);
-    let q = [
-        "start",
-        "--file",
-        "shop/.pipeflows/q.json",
-        "--from",
-        "look",
-        "it",
-    ];
-    let id = run(&d, &q).1;
+    let id = start_pipeline(&d, "q", &["--from", "look", "it"]);
     // The first `q` has the only place.
     fs::write(d.join("home/settings.json"), r#"{"maxParallel": 2}"#).unwrap();
     drop(_service);
     let _service = serve(&d);
     let j = until("it is before its start", || {
-        let j = job(&d, id.trim(), "working");
+        let j = job(&d, &id, "working");
         (j["at"] == 0).then_some(j)
     });
     assert_eq!(
@@ -195,10 +184,7 @@ fn a_case_called_else_and_a_way_back_before_the_start() {
         (&json!(["run", "back"]), &json!([0, 1]))
     );
     put_beside(&d, "go");
-    assert_eq!(
-        job(&d, id.trim(), "done")["states"],
-        json!(["done", "done"])
-    );
+    assert_eq!(job(&d, &id, "done")["states"], json!(["done", "done"]));
 }
 
 /// Several steps may give the same name, and what goes is only what a step after the target has given.

@@ -81,29 +81,23 @@ fn cancel_below(test: &str, can_interrupt: bool) {
     write_caller(&d);
     // Left alone, the first one writes into the copy while the second one is there.
     let answers = json!([{"sleep": 5, "sh": "touch \"$FAKE/went-on\""}, {"sleep": 6}]);
-    let mut service = serve_agents(&d, answers);
-    service.end("-TERM");
+    make_fakes(&d, answers);
     let settings = r#"{"pollSeconds": 0.03, "quietSeconds": 30, "stepMinutes": 0.02}"#;
     fs::write(d.join("home/settings.json"), settings).unwrap();
     if !can_interrupt {
-        let hc = fs::read_to_string(d.join("hc")).unwrap();
-        let broken = hc.replace("(me / \"interrupt\").touch()", "sys.exit(\"no\")");
-        assert_ne!(hc, broken);
-        fs::write(d.join("hc"), broken).unwrap();
+        change_herdr(&d, "(me / \"interrupt\").touch()", "sys.exit(\"no\")");
     }
     let _service = serve_fakes(&d, &[]);
-    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
-    assert_eq!(code, 0, "{err}");
-    let id = out.trim();
-    let first = job(&d, id, "waiting")["child"].clone();
+    let id = start_pipeline(&d, "outer", &["it"]);
+    let first = job(&d, &id, "waiting")["child"].clone();
     let first = first.as_str().unwrap();
     assert_eq!(run(&d, &["answer", first, "1", "cancel"]).0, 0);
     job(&d, first, "cancelled");
     until("the caller asks", || {
-        (job(&d, id, "waiting")["child"] == Value::Null).then_some(())
+        (job(&d, &id, "waiting")["child"] == Value::Null).then_some(())
     });
-    assert_eq!(run(&d, &["answer", id, "1", "again"]).0, 0);
-    job(&d, id, "done");
+    assert_eq!(run(&d, &["answer", &id, "1", "again"]).0, 0);
+    job(&d, &id, "done");
     let calls = told(&d);
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["cwd"], calls[1]["cwd"]);
@@ -237,12 +231,10 @@ fn a_cancel_of_a_called_pipeline_outlives_the_service() {
     write_caller(&d);
     let answers = json!([{"sleep": 5, "sh": "touch \"$FAKE/went-on\""}]);
     let mut service = serve_agents(&d, answers);
-    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
-    assert_eq!(code, 0, "{err}");
-    let id = out.trim();
+    let id = start_pipeline(&d, "outer", &["it"]);
     is_told(&d, 1);
     let child = until("the tab of the agent is known", || {
-        let child = job(&d, id, "working")["child"].clone();
+        let child = job(&d, &id, "working")["child"].clone();
         let child = child.as_str()?.to_string();
         job(&d, &child, "working")["terms"][0].as_str()?;
         Some(child)
@@ -255,7 +247,7 @@ fn a_cancel_of_a_called_pipeline_outlives_the_service() {
     fs::write(&file, saved.to_string()).unwrap();
     let _service = serve_fakes(&d, &[]);
     job(&d, &child, "cancelled");
-    job(&d, id, "waiting");
+    job(&d, &id, "waiting");
     std::thread::sleep(Duration::from_secs(6));
     assert!(!d.join("went-on").exists(), "it worked on");
 }
@@ -366,18 +358,16 @@ fn a_cancel_takes_all_that_the_job_calls_with_it() {
     let _agents = Agents(&d);
     write_caller(&d);
     let _service = serve_agents(&d, json!([{"sleep": 30}]));
-    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
-    assert_eq!(code, 0, "{err}");
-    let id = out.trim();
+    let id = start_pipeline(&d, "outer", &["it"]);
     is_told(&d, 1);
-    let child = job(&d, id, "working")["child"].clone();
-    assert_eq!(run(&d, &["cancel", id]).0, 0);
-    let j = job(&d, id, "cancelled");
+    let child = job(&d, &id, "working")["child"].clone();
+    assert_eq!(run(&d, &["cancel", &id]).0, 0);
+    let j = job(&d, &id, "cancelled");
     assert_eq!(j["states"], json!(["cancelled"]));
     job(&d, child.as_str().unwrap(), "cancelled");
     assert!(!is_alive(&agents(&d)[0]));
-    assert!(!d.join("home/work").join(id).exists() && !d.join("home/tmp").join(id).exists());
-    let (code, _, err) = run(&d, &["cancel", id]);
+    assert!(!d.join("home/work").join(&id).exists() && !d.join("home/tmp").join(&id).exists());
+    let (code, _, err) = run(&d, &["cancel", &id]);
     assert_eq!((code, err.contains("is over already")), (1, true), "{err}");
 }
 
@@ -387,33 +377,25 @@ fn a_talk_can_be_stopped_and_cancelled() {
         let d = folder(&format!("halt-talk-{is_down}"));
         let _agents = Agents(&d);
         let mut service = serve_agents(&d, json!([{"forget": 1}, {"forget": 1}]));
-        make_repo(&d);
         let step = json!({"id": "a", "title": "A", "kind": "agent", "talk": true, "needs": ["input"], "gives": "x", "do": "x"});
-        let p = json!({"name": "p", "about": "x", "input": "x", "steps": [step]});
-        fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
-        let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "it"]);
-        assert_eq!(code, 0, "{err}");
-        let id = out.trim();
+        write_pipeline(&d, "p", json!([step]), json!({}));
+        let id = start_pipeline(&d, "p", &["it"]);
         is_told(&d, 1);
         until("its tab is known", || {
-            job(&d, id, "waiting")["terms"][0].as_str().map(|_| ())
+            job(&d, &id, "waiting")["terms"][0].as_str().map(|_| ())
         });
         if is_down {
             service.end("-KILL");
         }
         assert_eq!(run(&d, &["stop"]).0, 0);
         let _service = is_down.then(|| serve_fakes(&d, &[]));
-        job(&d, id, "stopped");
-        let cards = || {
-            let state = fs::read_to_string(d.join("home/state.json")).unwrap();
-            let state: Value = serde_json::from_str(&state).unwrap();
-            state["cards"].as_array().unwrap().clone()
-        };
+        job(&d, &id, "stopped");
+        let cards = || state(&d)["cards"].as_array().unwrap().clone();
         assert!(cards().is_empty());
 
         assert_eq!(run(&d, &["continue"]).0, 0);
         is_told(&d, 2);
-        job(&d, id, "waiting");
+        job(&d, &id, "waiting");
         assert_eq!(cards()[0]["kind"], "talk");
         let calls = told(&d);
         assert_eq!(calls[0]["session"], calls[1]["session"]);
@@ -421,8 +403,8 @@ fn a_talk_can_be_stopped_and_cancelled() {
         assert!(prompt.starts_with("You were interrupted."), "{prompt}");
         assert!(prompt.contains("only after a yes"), "{prompt}");
 
-        assert_eq!(run(&d, &["cancel", id]).0, 0);
-        job(&d, id, "cancelled");
+        assert_eq!(run(&d, &["cancel", &id]).0, 0);
+        job(&d, &id, "cancelled");
         assert!(cards().is_empty());
         assert!(!is_alive(&agents(&d)[0]));
     }
@@ -433,22 +415,16 @@ fn a_talk_takes_no_place_and_what_was_tried_is_closed_with_the_job() {
     let d = folder("talk");
     let _agents = Agents(&d);
     let mut service = serve_agents(&d, json!([{"forget": 1}]));
-    make_repo(&d);
     let steps = json!([
         {"id": "plan", "title": "Plan", "kind": "agent", "talk": true, "needs": ["input"], "gives": "plan-out", "do": "x"},
         {"id": "ok", "title": "Your OK", "kind": "human", "needs": ["plan-out"], "gives": "ok-out", "ask": "Fine?", "try": "echo looks; sleep 60", "back": {"to": "plan", "max": 1}},
         {"id": "ship", "title": "Ship", "kind": "check", "needs": ["plan-out"], "gives": "shipped", "run": "true"},
     ]);
-    let p = json!({"name": "talk", "about": "x", "input": "x", "steps": steps});
-    let file = "shop/.pipeflows/talk.json";
-    fs::write(d.join(file), p.to_string()).unwrap();
-    let (code, out, err) = run(&d, &["start", "--file", file, "Lamp\nIt blinks"]);
-    assert_eq!(code, 0, "{err}");
-    let id = out.trim();
+    write_pipeline(&d, "talk", steps, json!({}));
+    let id = start_pipeline(&d, "talk", &["Lamp\nIt blinks"]);
     let card = |kind: &str| {
         until(kind, || {
-            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
-            let state: Value = serde_json::from_str(&state).unwrap();
+            let state = try_state(&d)?;
             let card = state["cards"].as_array().unwrap().first().cloned();
             card.filter(|c| c["kind"] == kind)
         })
@@ -457,7 +433,7 @@ fn a_talk_takes_no_place_and_what_was_tried_is_closed_with_the_job() {
     until("the agent has its work", || {
         (!told(&d).is_empty()).then_some(())
     });
-    assert_eq!(run(&d, &["try", id]).0, 1, "nothing to start yet");
+    assert_eq!(run(&d, &["try", &id]).0, 1, "nothing to start yet");
 
     // It outlives the service, and nobody pushes the agent while the user thinks.
     service.end("-TERM");
@@ -494,7 +470,7 @@ fn a_talk_takes_no_place_and_what_was_tried_is_closed_with_the_job() {
     let words: Vec<&str> = prompt.split_whitespace().collect();
     let ticket = words[words.iter().position(|w| *w == "hand-in").unwrap() + 2];
     with_input(
-        &["hand-in", id, ticket, "done", "agreed"],
+        &["hand-in", &id, ticket, "done", "agreed"],
         "green\n--- for the user ---\n**New**\n- a green lamp",
     );
     let ok = card("ok");
@@ -526,11 +502,11 @@ It was started with:
 - **Cancel the job**: the job ends here. Nothing that was done is undone";
     assert_eq!(ok["brief"], expected);
 
-    assert_eq!(with_input(&["try", id], ""), "t2");
+    assert_eq!(with_input(&["try", &id], ""), "t2");
     let tried = agents(&d)[1].clone();
     assert!(is_alive(&tried));
     let number = ok["id"].to_string();
-    assert_eq!(run(&d, &["answer", id, &number, "yes"]).0, 0);
-    job(&d, id, "done");
+    assert_eq!(run(&d, &["answer", &id, &number, "yes"]).0, 0);
+    job(&d, &id, "done");
     until("the tab is closed", || (!is_alive(&tried)).then_some(()));
 }

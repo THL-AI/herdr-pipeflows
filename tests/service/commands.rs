@@ -73,8 +73,7 @@ fn a_failure_asks_the_user_and_holds_no_place() {
     let j = job(&d, &bad, "waiting");
     assert_eq!(j["states"], json!(["wait", ""]));
     assert_eq!(j["results"][0]["text"], "S0: failed. it is red");
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
-    let state: Value = serde_json::from_str(&state).unwrap();
+    let state = state(&d);
     assert_eq!(state["cards"].as_array().unwrap().len(), 1);
     assert_eq!(state["cards"][0]["why"], "exit code 3\nlooked\nit is red");
 }
@@ -88,8 +87,7 @@ fn a_command_without_output_and_one_ended_by_a_signal() {
     let third = "[ \"$IN_OUT_1\" = $'exit code 0\\n  a' ] && kill -9 $$";
     let id = start(&d, &["true", second, third], &["x"]);
     assert_eq!(job(&d, &id, "waiting")["at"], 2);
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap();
-    let state: Value = serde_json::from_str(&state).unwrap();
+    let state = state(&d);
     assert_eq!(state["cards"][0]["why"], "exit code 137");
 }
 
@@ -196,9 +194,7 @@ fn a_job_that_ended_long_ago_is_cleared_up_before_it_is_forgotten() {
         ("outer", json!([call("inner", json!({}))])),
         ("inner", json!([step("a", json!({}))])),
     ] {
-        let p = json!({"name": name, "about": "x", "input": "x", "steps": steps, "on": on});
-        let file = d.join(format!("shop/.pipeflows/{name}.json"));
-        fs::write(file, p.to_string()).unwrap();
+        write_pipeline(&d, name, steps, json!({"on": on}));
     }
     let ended = || fs::read_to_string(d.join("shop/ended")).unwrap_or_default();
     let file = |id: &str| d.join(format!("home/jobs/{id}.json"));
@@ -213,10 +209,7 @@ fn a_job_that_ended_long_ago_is_cleared_up_before_it_is_forgotten() {
     // Each is a job with the one that it called.
     let mut service = serve(&d);
     let jobs = [(); 3].map(|()| {
-        let args = ["start", "--file", "shop/.pipeflows/outer.json", "it"];
-        let (code, out, err) = run(&d, &args);
-        assert_eq!(code, 0, "{err}");
-        let id = out.trim().to_string();
+        let id = start_pipeline(&d, "outer", &["it"]);
         let called = job(&d, &id, "done")["children"]["inner"].clone();
         let called = called.as_str().unwrap().to_string();
         until("nothing is left to do", || {
@@ -256,9 +249,7 @@ fn a_job_that_ended_long_ago_is_cleared_up_before_it_is_forgotten() {
             jobs.iter().flatten().all(|id| is_through(id)).then_some(())
         });
         until("the state has none of them", || {
-            let state = fs::read_to_string(d.join("home/state.json")).ok()?;
-            let state: Value = serde_json::from_str(&state).unwrap();
-            (state["jobs"] == json!([])).then_some(())
+            (try_state(&d)?["jobs"] == json!([])).then_some(())
         });
         service.end("-TERM");
         assert!(!work.exists());
@@ -293,12 +284,10 @@ fn what_is_said_while_the_service_is_down_is_kept() {
 
 /// What the feed says to the user, the newest first: the job, its title and project, and the text.
 fn told_you(d: &Path) -> Vec<[String; 4]> {
-    let state = fs::read_to_string(d.join("home/state.json")).unwrap_or("{}".into());
-    let state: Value = serde_json::from_str(&state).unwrap();
-    let feed = state["feed"].as_array().into_iter().flatten();
-    feed.filter(|e| e["level"] == "you")
-        .map(|e| ["job", "title", "project", "text"].map(|k| e[k].as_str().unwrap_or("").into()))
-        .collect()
+    let feed = feed_lines(d, "you");
+    let line =
+        |e: &Value| ["job", "title", "project", "text"].map(|k| e[k].as_str().unwrap_or("").into());
+    feed.iter().map(line).collect()
 }
 
 #[test]
@@ -338,19 +327,17 @@ fn a_called_job_whose_file_cannot_be_read_is_not_written_over() {
     let _agents = Agents(&d);
     write_caller(&d);
     let mut service = serve_agents(&d, json!([{"sleep": 30}, {}]));
-    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/outer.json", "it"]);
-    assert_eq!(code, 0, "{err}");
-    let id = out.trim();
+    let id = start_pipeline(&d, "outer", &["it"]);
     is_told(&d, 1);
-    let child = job(&d, id, "working")["child"].clone();
+    let child = job(&d, &id, "working")["child"].clone();
     service.end("-TERM");
     let file = d.join(format!("home/jobs/{}.json", child.as_str().unwrap()));
     fs::write(&file, "{}").unwrap();
 
     let _service = serve_fakes(&d, &[]);
-    job(&d, id, "waiting");
-    assert_eq!(run(&d, &["answer", id, "1", "again"]).0, 0);
-    assert_ne!(job(&d, id, "done")["children"]["sub"], child);
+    job(&d, &id, "waiting");
+    assert_eq!(run(&d, &["answer", &id, "1", "again"]).0, 0);
+    assert_ne!(job(&d, &id, "done")["children"]["sub"], child);
     assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
 }
 

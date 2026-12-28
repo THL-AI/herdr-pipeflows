@@ -13,17 +13,13 @@ fn log_and_try_wait_while_herdr_is_away() {
     let d = folder("away");
     let _agents = Agents(&d);
     let _service = serve_agents(&d, json!([]));
-    make_repo(&d);
     let steps = json!([
         {"id": "a", "title": "A", "kind": "check", "needs": ["input"], "gives": "a-out", "run": "echo looks"},
         {"id": "ok", "title": "Ok", "kind": "human", "needs": ["a-out"], "gives": "ok-out", "ask": "Fine?", "try": "sleep 60"},
     ]);
-    let p = json!({"name": "p", "about": "x", "input": "x", "steps": steps});
-    fs::write(d.join("shop/.pipeflows/p.json"), p.to_string()).unwrap();
-    let (code, out, err) = run(&d, &["start", "--file", "shop/.pipeflows/p.json", "x"]);
-    assert_eq!(code, 0, "{err}");
-    let id = out.trim();
-    let space = job(&d, id, "waiting")["space"].clone();
+    write_pipeline(&d, "p", steps, json!({}));
+    let id = start_pipeline(&d, "p", &["x"]);
+    let space = job(&d, &id, "waiting")["space"].clone();
     let away = |seconds: f64| {
         let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
         let end = now.as_secs_f64() + seconds;
@@ -32,7 +28,7 @@ fn log_and_try_wait_while_herdr_is_away() {
     let open = |what: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pipeflows"));
         command
-            .args([what, id])
+            .args([what, &id])
             .env("PIPEFLOWS_HOME", d.join("home"));
         command.env("FAKE", &d).env("PIPEFLOWS_HC", d.join("hc"));
         command.env("PIPEFLOWS_APP", "true");
@@ -66,22 +62,25 @@ fn log_and_try_wait_while_herdr_is_away() {
 
     // The service knows both tabs.
     away(0.0);
-    assert_eq!(run(&d, &["cancel", id]).0, 0);
-    job(&d, id, "cancelled");
+    assert_eq!(run(&d, &["cancel", &id]).0, 0);
+    job(&d, &id, "cancelled");
     until("the tabs are closed", || {
         (!agents(&d).iter().any(|pid| is_alive(pid))).then_some(())
     });
 }
 
+/// Puts these lines into the stand-in of Herdr, before it does what it is asked: `a[0]` is what that is, and `d.parent` the folder of the test.
+fn herdr_first(d: &Path, lines: &str) {
+    change_herdr(d, "\nlost = ", &format!("\n{lines}\nlost = "));
+}
+
 /// A service whose Herdr hangs in `read` or `kill` while there is a file `hang-read` or `hang-kill`. Then its process is in a file `hangs-read`.
 fn serve_with_slow_herdr(d: &Path, answers: Value) -> Service {
-    let mut service = serve_agents(d, answers);
-    service.end("-TERM");
-    let hc = fs::read_to_string(d.join("hc")).unwrap();
-    let hang = "\nwhile (d.parent / f'hang-{a[0]}').exists(): (d.parent / f'hangs-{a[0]}').write_text(f'{os.getpid()}\\n'); time.sleep(0.05)\nlost = ";
-    let slow = hc.replacen("\nlost = ", hang, 1);
-    assert_ne!(hc, slow);
-    fs::write(d.join("hc"), slow).unwrap();
+    make_fakes(d, answers);
+    herdr_first(
+        d,
+        r"while (d.parent / f'hang-{a[0]}').exists(): (d.parent / f'hangs-{a[0]}').write_text(f'{os.getpid()}\n'); time.sleep(0.05)",
+    );
     serve_fakes(d, &[])
 }
 
@@ -141,17 +140,7 @@ fn a_herdr_that_hangs_at_the_end_of_a_run_holds_up_nothing() {
     fs::write(d.join("queue.json"), r#"[{"outcome": "ask"}]"#).unwrap();
     fs::write(d.join("hang-read"), "").unwrap();
     fs::remove_file(d.join("hangs-read")).unwrap();
-    let (code, _, err) = run(
-        &d,
-        &[
-            "start",
-            "--file",
-            "shop/.pipeflows/p.json",
-            "--set",
-            "in-0=x",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
+    start_pipeline(&d, "p", &["--set", "in-0=x"]);
     herdr_hangs(&d, "read");
     ends_in_time(&mut service);
     fs::remove_file(d.join("hang-read")).unwrap();
@@ -224,12 +213,10 @@ fn a_herdr_that_is_away_at_the_end_of_a_job_is_told() {
 fn serve_with_refusing_herdr(d: &Path, answers: Value, settings: &str) -> Service {
     make_fakes(d, answers);
     fs::write(d.join("home/settings.json"), settings).unwrap();
-    let hc = fs::read_to_string(d.join("hc")).unwrap();
-    let refuse =
-        "\nif (d.parent / f'refuse-{a[0]}').exists(): sys.exit(f'no {a[0]}\\nfor you')\nlost = ";
-    let refusing = hc.replacen("\nlost = ", refuse, 1);
-    assert_ne!(hc, refusing);
-    fs::write(d.join("hc"), refusing).unwrap();
+    herdr_first(
+        d,
+        r"if (d.parent / f'refuse-{a[0]}').exists(): sys.exit(f'no {a[0]}\nfor you')",
+    );
     serve_fakes(d, &[])
 }
 
@@ -278,8 +265,7 @@ fn what_herdr_refuses_while_an_agent_is_watched_is_shown() {
         });
         let asks = |ask: &str| {
             until(ask, || {
-                let text = fs::read_to_string(d.join("home/state.json")).unwrap();
-                let state: Value = serde_json::from_str(&text).unwrap();
+                let state = state(&d);
                 let card = &state["cards"][0];
                 (card["ask"] == ask).then(|| card["brief"].as_str().unwrap().to_string())
             })
@@ -312,16 +298,13 @@ fn what_herdr_refuses_while_an_agent_is_watched_is_shown() {
 fn serve_with_late_herdr(d: &Path, answers: Value, settings: &str) -> Service {
     make_fakes(d, answers);
     fs::write(d.join("home/settings.json"), settings).unwrap();
-    let hc = fs::read_to_string(d.join("hc")).unwrap();
-    let hang = r#"
-open(d.parent / 'asked', 'a').write(a[0] + '\n')
+    herdr_first(
+        d,
+        r"open(d.parent / 'asked', 'a').write(a[0] + '\n')
 def hang():
     while (d.parent / f'hang-{a[0]}').exists(): (d.parent / f'hangs-{a[0]}').touch(); time.sleep(0.05)
-import atexit; atexit.register(hang)
-lost = "#;
-    let late = hc.replacen("\nlost = ", hang, 1);
-    assert_ne!(hc, late);
-    fs::write(d.join("hc"), late).unwrap();
+import atexit; atexit.register(hang)",
+    );
     serve_fakes(d, &[])
 }
 
