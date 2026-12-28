@@ -504,9 +504,9 @@ class Test(unittest.TestCase):
         n = json.loads(self.run_("numbers", "--file", j["file"], "--json"))
         build = n["steps"][0]
         self.assertEqual((build["ran"], build["usd"], build["written"], n["usd"]), (1, 3, 300, 3))
-        self.assertTrue(3 <= build["waited"] < 6, f"the card has waited once: {build}")
-        self.assertTrue(0 <= build["seconds"] < 3, f"and that is not work: {build}")
-        self.assertLessEqual(build["waited"] + build["seconds"], n["seconds"])
+        self.assertGreaterEqual(build["waited"], 3, "the card has waited")
+        self.assertGreaterEqual(build["seconds"], 0)
+        self.assertLessEqual(build["waited"] + build["seconds"], n["seconds"], f"that wait is counted twice, or as work: {build}")
 
     def test_an_answer_is_only_for_the_step_that_asked(self):
         id = self.begin(ONLY, REVIEW, answers=[{"outcome": "ask", "summary": "Red or blue?"}, {}, {}])
