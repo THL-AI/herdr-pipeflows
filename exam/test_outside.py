@@ -423,6 +423,32 @@ class Test(unittest.TestCase):
         self.job(id, "done")
         self.assertIn("already answered", self.run_("answer", id, old["id"], "reply", "late", code=1))
 
+    def test_a_result_after_a_question_is_a_run_of_its_own(self):
+        look = {**HOOK, "needs": ["build-out"], "run": "echo LOOKED"}
+        id = self.begin(ONLY, ASK, look, answers=[{"outcome": "ask", "summary": "Which one?", "usd": 3, "written": 300}])
+        self.card(id)
+        self.assertEqual(self.job(id, "waiting")["files"], "")
+        time.sleep(3)
+        call = self.calls()[0]
+        (Path(call["cwd"]) / "a.txt").write_text("good\n")
+        with open(self.d / "terms" / call["term"] / "screen", "a") as f:
+            f.write("THE LAST SCREEN\n")
+        self.hand_in(0, "B it is")
+        self.until(lambda s: s["cards"] and s["cards"][0]["kind"] == "ok")
+        j = self.until(lambda s: next((j for j in s["jobs"] if j["id"] == id and j["files"]), None))
+        self.assertIn("1 file changed", j["files"])
+        self.assertEqual([(r["step"], r["outcome"], r["text"]) for r in j["results"]], [("Build", "ask", "Which one?"), ("Build", "done", "agreed")])
+        self.pick(id, "yes", kind="ok")
+        self.job(id, "done")
+        logs = [f.read_text() for f in sorted((self.home / "logs" / id).glob("*"))]
+        self.assertEqual([("THE LAST SCREEN" in log, "LOOKED" in log) for log in logs], [(False, False), (True, False), (False, True)])
+        n = json.loads(self.run_("numbers", "--file", j["file"], "--json"))
+        build = n["steps"][0]
+        self.assertEqual((build["ran"], build["usd"], build["written"], n["usd"]), (1, 3, 300, 3))
+        self.assertTrue(3 <= build["waited"] < 6, f"the card has waited once: {build}")
+        self.assertTrue(0 <= build["seconds"] < 3, f"and that is not work: {build}")
+        self.assertLessEqual(build["waited"] + build["seconds"], n["seconds"])
+
     def test_an_answer_is_only_for_the_step_that_asked(self):
         id = self.begin(ONLY, REVIEW, answers=[{"outcome": "ask", "summary": "Red or blue?"}, {}, {}])
         self.pick(id, "reply", "red, please", kind="question")

@@ -73,8 +73,8 @@ enum Message {
         cleared: Option<Vec<String>>,
         tabs: Vec<String>,
     },
-    /// The last screen of an agent is in its log, or could not be read. With the id of the job that the user started.
-    Screen(String),
+    /// The last screen of an agent is in this log, or could not be read.
+    Screen(PathBuf),
     /// The tab with this address, of a `try` that came too late, is closed, or may still be open.
     Closed(String, Result<(), Trouble>),
 }
@@ -90,9 +90,9 @@ struct Service {
     /// The jobs whose `ended` commands are given to `beside`.
     leaving: HashSet<String>,
     awake: Awake,
-    /// The jobs that the user started where the screen of an agent is read now. Until that is done no step of them begins,
-    /// as it could take the tab, and none is cleared up.
-    reading: HashSet<String>,
+    /// The logs that get the screen of an agent now, each with the id of the job that the user started. Until that is done no step
+    /// of that job begins, as it could take the tab, and it is not cleared up.
+    reading: HashMap<PathBuf, String>,
     /// The tabs of a `try` that came after its job was cleared up, by address. None: a thread closes it now.
     closing: HashMap<String, Option<Result<(), Trouble>>>,
     /// The copies where a run has ended since git was last asked about them, by the job that the user started.
@@ -203,7 +203,7 @@ impl Service {
             beside: Beside::new(),
             leaving: HashSet::new(),
             awake: Awake::default(),
-            reading: HashSet::new(),
+            reading: HashMap::new(),
             closing: HashMap::new(),
             touched: HashSet::new(),
             at_git: HashSet::new(),
@@ -541,7 +541,7 @@ impl Service {
     fn look_after_copies(&mut self) {
         for job in self.jobs.values().filter(|j| j.id == j.root) {
             let is_touched = self.touched.contains(&job.id);
-            if job.is_clearing && self.reading.contains(&job.id) {
+            if job.is_clearing && self.is_reading(&job.id) {
                 continue; // the tab is still needed
             }
             if !(is_touched || job.is_clearing) || !self.at_git.insert(job.id.clone()) {
@@ -660,7 +660,7 @@ impl Service {
                 }
                 free -= 1;
             }
-            if self.reading.contains(&job.root) {
+            if self.is_reading(&job.root) {
                 continue; // it keeps its place, as this is over in a moment
             }
             job.status = Status::Working;
@@ -730,8 +730,8 @@ impl Service {
                 cleared,
                 tabs,
             } => return self.copy_seen(&job, files, cleared, &tabs),
-            Message::Screen(root) => {
-                self.reading.remove(&root);
+            Message::Screen(log) => {
+                self.reading.remove(&log);
                 return;
             }
             Message::Closed(address, closed) => {
@@ -792,28 +792,42 @@ impl Service {
         }
     }
 
+    /// Whether the screen of an agent of this job, which the user started, is read now.
+    fn is_reading(&self, root: &str) -> bool {
+        self.reading.values().any(|r| r == root)
+    }
+
     /// The run is over: its thread is not needed any more, and it goes into the list.
     fn close_run(&mut self, job: &mut Job, outcome: Outcome, summary: &str) {
-        let Some(run) = self.running.remove(&job.id) else {
-            return;
-        };
-        run.stop.store(true, Ordering::Relaxed);
+        // The thread of an agent that has asked something ended with the question.
+        if let Some(run) = self.running.remove(&job.id) {
+            run.stop.store(true, Ordering::Relaxed);
+        }
+        let is_running = job.is_running();
         job.close_card();
+        // While the card of a question was open, all time counts as waiting for the user, in `waits`. So a result that comes then
+        // is a run that takes no time.
+        let (start, waited) = if is_running {
+            (job.begun, job.held)
+        } else {
+            (now(), 0.0)
+        };
+        let log = command::log(job); // of this run, as it is not in the list yet
         let step = text(&job.steps[job.at], "id");
         if job.is_by_agent()
             && let Some(tab) = job.tabs.get(step).filter(|t| job.has_its_work(t))
         {
             // Beside the work, as Herdr may not answer.
-            self.reading.insert(job.root.clone());
-            let (address, root) = (tab.address.clone(), job.root.clone());
+            self.reading.insert(log.clone(), job.root.clone());
+            let address = tab.address.clone();
             let sender = self.sender.clone();
             std::thread::spawn(move || {
                 if let Ok(screen) = herdr::read(&address, 5, &NEVER)
-                    && let Ok(mut log) = File::options().append(true).create(true).open(&run.log)
+                    && let Ok(mut file) = File::options().append(true).create(true).open(&log)
                 {
-                    let _ = log.write_all(screen.as_bytes());
+                    let _ = file.write_all(screen.as_bytes());
                 }
-                let _ = sender.send(Message::Screen(root));
+                let _ = sender.send(Message::Screen(log));
             });
         }
         let session = job.tabs.get(step).map(|t| t.session.clone());
@@ -824,9 +838,9 @@ impl Service {
             step,
             outcome,
             summary: summary.into(),
-            start: job.begun,
+            start,
             end: now(),
-            waited: job.held,
+            waited,
             session,
         });
     }
@@ -850,7 +864,6 @@ impl Service {
             );
         }
         self.close_run(job, outcome, &summary);
-        job.close_card();
         if !about.is_empty() {
             // It is one thing for the whole job, whichever pipeline has found it out.
             self.top(job).about = clip(&about, 1200);
